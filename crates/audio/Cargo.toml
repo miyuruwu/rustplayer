@@ -1,0 +1,11 @@
+[package]
+name = "player-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Only the formats we need: keeps the binary and RAM small.
+rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "mp4", "flac", "vorbis", "wav"] }
+thiserror.workspace = true
+tracing.workspace = true

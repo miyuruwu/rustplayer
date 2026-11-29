@@ -1,0 +1,795 @@
+// No console window on Windows release builds.
+#![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
+
+//! UI layer + wiring. All state lives on the UI thread in `App`; background
+//! threads (audio, network, library scan) talk to it through `dispatch(Msg)`.
+
+slint::include_modules!();
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use player_audio::{AudioCmd, AudioEngine, AudioEvent};
+use player_core::queue::Queue;
+use player_core::{format_duration, JobState, RepeatMode, SearchResult, Track};
+use player_downloader::{AudioFormat, DownloadError, Tools};
+use player_library::Library;
+use slint::{ComponentHandle, ModelRc, VecModel};
+use tokio::sync::{mpsc, watch};
+
+// ---------------------------------------------------------------------------
+// Cross-thread messages
+// ---------------------------------------------------------------------------
+
+enum Msg {
+    Audio(AudioEvent),
+    SearchDone(Result<Vec<SearchResult>, String>),
+    Job { video_id: String, state: JobState },
+    JobDone { video_id: String, result: Result<PathBuf, DownloadError> },
+    ScanDone { result: Result<usize, String>, announce: bool },
+    Banner(String),
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// Run `f` against the app state. Must be called on the UI thread.
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|cell| {
+        let mut guard = cell.try_borrow_mut().ok()?;
+        let app = guard.as_mut()?;
+        Some(f(app))
+    })
+}
+
+/// Deliver a message to the UI thread from anywhere.
+fn dispatch(msg: Msg) {
+    let _ = slint::invoke_from_event_loop(move || {
+        with_app(|app| app.handle(msg));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Network thread (tokio, current-thread runtime)
+// ---------------------------------------------------------------------------
+
+enum NetCmd {
+    Search(String),
+    Download { video_id: String, out_dir: PathBuf },
+    Cancel(String),
+    UpdateYtdlp,
+}
+
+fn spawn_net_thread(app_dir: PathBuf) -> mpsc::UnboundedSender<NetCmd> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<NetCmd>();
+    std::thread::Builder::new()
+        .name("net".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("failed to start tokio runtime");
+            rt.block_on(async move {
+                let mut cancels: HashMap<String, watch::Sender<bool>> = HashMap::new();
+                while let Some(cmd) = rx.recv().await {
+                    // Locate tools per command so dropping yt-dlp into `tools/`
+                    // works without restarting the app.
+                    let tools = Tools::locate(&app_dir);
+                    match cmd {
+                        NetCmd::Search(query) => {
+                            tokio::spawn(async move {
+                                let result = match tools {
+                                    Ok(t) => player_downloader::search(&t, &query, 12)
+                                        .await
+                                        .map_err(|e| e.to_string()),
+                                    Err(e) => Err(e.to_string()),
+                                };
+                                dispatch(Msg::SearchDone(result));
+                            });
+                        }
+                        NetCmd::Download { video_id, out_dir } => {
+                            let (cancel_tx, cancel_rx) = watch::channel(false);
+                            cancels.insert(video_id.clone(), cancel_tx);
+                            tokio::spawn(async move {
+                                let result = match tools {
+                                    Ok(t) => {
+                                        let id = video_id.clone();
+                                        player_downloader::download(
+                                            &t,
+                                            &video_id,
+                                            &out_dir,
+                                            AudioFormat::Mp3,
+                                            move |state| dispatch(Msg::Job { video_id: id.clone(), state }),
+                                            cancel_rx,
+                                        )
+                                        .await
+                                    }
+                                    Err(e) => Err(e),
+                                };
+                                dispatch(Msg::JobDone { video_id, result });
+                            });
+                        }
+                        NetCmd::Cancel(video_id) => {
+                            if let Some(tx) = cancels.remove(&video_id) {
+                                let _ = tx.send(true);
+                            }
+                        }
+                        NetCmd::UpdateYtdlp => {
+                            tokio::spawn(async move {
+                                let text = match tools {
+                                    Ok(t) => match player_downloader::update_ytdlp(&t).await {
+                                        Ok(out) => out.lines().last().unwrap_or("yt-dlp is up to date").to_string(),
+                                        Err(e) => format!("yt-dlp update failed: {e}"),
+                                    },
+                                    Err(e) => e.to_string(),
+                                };
+                                dispatch(Msg::Banner(text));
+                            });
+                        }
+                    }
+                }
+            });
+        })
+        .expect("failed to spawn network thread");
+    tx
+}
+
+// ---------------------------------------------------------------------------
+// App state
+// ---------------------------------------------------------------------------
+
+struct Job {
+    video_id: String,
+    title: String,
+    state: JobState,
+}
+
+struct App {
+    ui: slint::Weak<AppWindow>,
+    lib: Library,
+    audio: AudioEngine,
+    net: mpsc::UnboundedSender<NetCmd>,
+    queue: Queue,
+
+    music_dir: PathBuf,
+    download_dir: PathBuf,
+    db_path: PathBuf,
+
+    view: i32,
+    filter: String,
+    selected_playlist: Option<i64>,
+    displayed: Vec<Track>,
+
+    now: Option<Track>,
+    generation: u64,
+    playing: bool,
+    ended: bool,
+    position_ms: u64,
+
+    results: Vec<SearchResult>,
+    jobs: Vec<Job>,
+}
+
+impl App {
+    fn ui(&self) -> Option<AppWindow> {
+        self.ui.upgrade()
+    }
+
+    fn banner(&self, text: impl Into<String>) {
+        if let Some(ui) = self.ui() {
+            ui.set_banner(text.into().into());
+        }
+    }
+
+    // ---- views -----------------------------------------------------------
+
+    fn set_view(&mut self, view: i32) {
+        self.view = view;
+        let title = match view {
+            0 => "Library".to_string(),
+            1 => "Liked songs".to_string(),
+            2 => "Search YouTube".to_string(),
+            3 => "Downloads".to_string(),
+            _ => self
+                .lib
+                .playlists()
+                .ok()
+                .and_then(|ps| ps.into_iter().find(|p| Some(p.id) == self.selected_playlist))
+                .map(|p| p.name)
+                .unwrap_or_else(|| "Playlist".into()),
+        };
+        if let Some(ui) = self.ui() {
+            ui.set_view(view);
+            ui.set_list_title(title.into());
+            ui.set_banner("".into());
+            ui.set_selected_playlist(self.selected_playlist.map(|i| i as i32).unwrap_or(-1));
+        }
+        match view {
+            0 | 1 | 4 => self.refresh_tracks(),
+            2 => self.push_results(),
+            _ => self.push_jobs(),
+        }
+    }
+
+    fn refresh_tracks(&mut self) {
+        let loaded = match self.view {
+            0 if self.filter.trim().is_empty() => self.lib.all_tracks(),
+            0 => self.lib.search(self.filter.trim()),
+            1 => self.lib.liked_tracks(),
+            4 => match self.selected_playlist {
+                Some(id) => self.lib.playlist_tracks(id),
+                None => Ok(Vec::new()),
+            },
+            _ => return,
+        };
+        match loaded {
+            Ok(tracks) => {
+                self.displayed = tracks;
+                self.push_tracks();
+            }
+            Err(e) => self.banner(format!("Library error: {e}")),
+        }
+    }
+
+    fn push_tracks(&self) {
+        let Some(ui) = self.ui() else { return };
+        let now_id = self.now.as_ref().map(|t| t.id);
+        let rows: Vec<TrackRow> = self
+            .displayed
+            .iter()
+            .map(|t| TrackRow {
+                id: t.id as i32,
+                title: t.title.clone().into(),
+                artist: t.display_artist().into(),
+                duration: format_duration(t.duration_ms).into(),
+                liked: t.liked,
+                playing: Some(t.id) == now_id,
+            })
+            .collect();
+        ui.set_tracks(ModelRc::new(VecModel::from(rows)));
+    }
+
+    fn push_playlists(&self) {
+        let Some(ui) = self.ui() else { return };
+        let rows: Vec<PlaylistRow> = self
+            .lib
+            .playlists()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| PlaylistRow { id: p.id as i32, name: p.name.into() })
+            .collect();
+        ui.set_playlists(ModelRc::new(VecModel::from(rows)));
+    }
+
+    fn push_results(&self) {
+        let Some(ui) = self.ui() else { return };
+        let rows: Vec<SearchRow> = self
+            .results
+            .iter()
+            .map(|r| SearchRow {
+                video_id: r.video_id.clone().into(),
+                title: r.title.clone().into(),
+                channel: r.channel.clone().into(),
+                duration: r.duration_secs.map(|s| format_duration(s * 1000)).unwrap_or_default().into(),
+                saved: self.lib.has_video_id(&r.video_id).unwrap_or(false)
+                    || self.jobs.iter().any(|j| j.video_id == r.video_id && !matches!(j.state, JobState::Failed { .. })),
+            })
+            .collect();
+        ui.set_results(ModelRc::new(VecModel::from(rows)));
+    }
+
+    fn push_jobs(&self) {
+        let Some(ui) = self.ui() else { return };
+        let rows: Vec<JobRow> = self
+            .jobs
+            .iter()
+            .rev()
+            .map(|j| JobRow {
+                video_id: j.video_id.clone().into(),
+                title: j.title.clone().into(),
+                status: j.state.label().into(),
+                percent: match &j.state {
+                    JobState::Downloading { percent, .. } => *percent,
+                    JobState::Done { .. } => 100.0,
+                    JobState::Converting | JobState::Tagging | JobState::Indexing => 100.0,
+                    _ => 0.0,
+                },
+                failed: matches!(j.state, JobState::Failed { .. }),
+                finished: j.state.is_finished(),
+            })
+            .collect();
+        ui.set_has_finished_jobs(self.jobs.iter().any(|j| j.state.is_finished()));
+        ui.set_jobs(ModelRc::new(VecModel::from(rows)));
+    }
+
+    // ---- playback --------------------------------------------------------
+
+    fn play_index(&mut self, idx: usize) {
+        if idx >= self.displayed.len() {
+            return;
+        }
+        let ids = self.displayed.iter().map(|t| t.id).collect();
+        self.queue.set(ids, idx);
+        self.play_current();
+    }
+
+    fn play_current(&mut self) {
+        let Some(id) = self.queue.current() else { return };
+        let track = self
+            .displayed
+            .iter()
+            .find(|t| t.id == id)
+            .cloned()
+            .or_else(|| self.lib.get_track(id).ok().flatten());
+        let Some(track) = track else { return };
+
+        self.generation += 1;
+        self.audio.send(AudioCmd::Load {
+            generation: self.generation,
+            path: track.path.clone(),
+            paused: false,
+        });
+        self.playing = true;
+        self.ended = false;
+        self.position_ms = 0;
+        if let Some(ui) = self.ui() {
+            ui.set_now_title(track.title.clone().into());
+            ui.set_now_artist(track.display_artist().into());
+            ui.set_is_playing(true);
+            ui.set_position_ms(0.0);
+            ui.set_position_text("0:00".into());
+            ui.set_duration_ms(track.duration_ms as f32);
+            ui.set_duration_text(format_duration(track.duration_ms).into());
+        }
+        self.now = Some(track);
+        self.push_tracks();
+    }
+
+    fn toggle_play(&mut self) {
+        if self.now.is_none() {
+            if !self.displayed.is_empty() {
+                self.play_index(0);
+            }
+            return;
+        }
+        if self.ended {
+            self.play_current();
+            return;
+        }
+        if self.playing {
+            self.audio.send(AudioCmd::Pause);
+        } else {
+            self.audio.send(AudioCmd::Play);
+        }
+        self.playing = !self.playing;
+        if let Some(ui) = self.ui() {
+            ui.set_is_playing(self.playing);
+        }
+    }
+
+    fn next(&mut self) {
+        if self.queue.next(false).is_some() {
+            self.play_current();
+        }
+    }
+
+    fn prev(&mut self) {
+        // Like most players: restart the track if we are past the first seconds.
+        if self.position_ms > 3000 {
+            self.seek(0);
+        } else if self.queue.prev().is_some() {
+            self.play_current();
+        }
+    }
+
+    fn seek(&mut self, ms: u64) {
+        if self.now.is_none() || self.ended {
+            return;
+        }
+        self.audio.send(AudioCmd::Seek { ms });
+        self.position_ms = ms;
+        if let Some(ui) = self.ui() {
+            ui.set_position_ms(ms as f32);
+            ui.set_position_text(format_duration(ms).into());
+        }
+    }
+
+    fn toggle_shuffle(&mut self) {
+        let on = !self.queue.shuffle();
+        self.queue.set_shuffle(on);
+        if let Some(ui) = self.ui() {
+            ui.set_shuffle(on);
+        }
+    }
+
+    fn cycle_repeat(&mut self) {
+        let mode = self.queue.repeat().cycle();
+        self.queue.set_repeat(mode);
+        if let Some(ui) = self.ui() {
+            ui.set_repeat_mode(match mode {
+                RepeatMode::Off => 0,
+                RepeatMode::All => 1,
+                RepeatMode::One => 2,
+            });
+        }
+    }
+
+    fn on_track_ended(&mut self) {
+        if self.queue.next(true).is_some() {
+            self.play_current();
+        } else {
+            self.playing = false;
+            self.ended = true;
+            self.position_ms = 0;
+            if let Some(ui) = self.ui() {
+                ui.set_is_playing(false);
+                ui.set_position_ms(0.0);
+                ui.set_position_text("0:00".into());
+            }
+        }
+    }
+
+    // ---- library actions -------------------------------------------------
+
+    fn toggle_like(&mut self, id: i64) {
+        if let Err(e) = self.lib.toggle_liked(id) {
+            self.banner(format!("Could not update favorite: {e}"));
+            return;
+        }
+        self.refresh_tracks();
+    }
+
+    fn create_playlist(&mut self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        match self.lib.create_playlist(name) {
+            Ok(_) => self.push_playlists(),
+            Err(e) => self.banner(format!("Could not create playlist: {e}")),
+        }
+    }
+
+    fn delete_playlist(&mut self, id: i64) {
+        if let Err(e) = self.lib.delete_playlist(id) {
+            self.banner(format!("Could not delete playlist: {e}"));
+            return;
+        }
+        self.selected_playlist = None;
+        self.push_playlists();
+        self.set_view(0);
+    }
+
+    fn open_playlist(&mut self, id: i64) {
+        self.selected_playlist = Some(id);
+        self.set_view(4);
+    }
+
+    fn add_to_playlist(&mut self, track: i64, playlist: i64) {
+        match self.lib.add_to_playlist(playlist, track) {
+            Ok(()) => {
+                let name = self
+                    .lib
+                    .playlists()
+                    .ok()
+                    .and_then(|ps| ps.into_iter().find(|p| p.id == playlist))
+                    .map(|p| p.name)
+                    .unwrap_or_default();
+                self.banner(format!("Added to \"{name}\""));
+            }
+            Err(e) => self.banner(format!("Could not add to playlist: {e}")),
+        }
+    }
+
+    fn remove_from_playlist(&mut self, track: i64) {
+        if let Some(pl) = self.selected_playlist {
+            if let Err(e) = self.lib.remove_from_playlist(pl, track) {
+                self.banner(format!("Could not remove: {e}"));
+            }
+            self.refresh_tracks();
+        }
+    }
+
+    fn rescan(&mut self, announce: bool) {
+        let db = self.db_path.clone();
+        let dir = self.music_dir.clone();
+        std::thread::spawn(move || {
+            // Separate connection: scanning must not block the UI thread.
+            let result = Library::open(&db)
+                .and_then(|lib| {
+                    let n = lib.scan_dir(&dir)?;
+                    lib.prune_missing()?;
+                    Ok(n)
+                })
+                .map_err(|e| e.to_string());
+            dispatch(Msg::ScanDone { result, announce });
+        });
+        if announce {
+            self.banner("Scanning your music folder...");
+        }
+    }
+
+    // ---- YouTube ---------------------------------------------------------
+
+    fn search_youtube(&mut self, query: &str) {
+        let query = query.trim();
+        if query.is_empty() {
+            return;
+        }
+        if let Some(ui) = self.ui() {
+            ui.set_searching(true);
+            ui.set_banner("".into());
+        }
+        let _ = self.net.send(NetCmd::Search(query.to_string()));
+    }
+
+    fn start_download(&mut self, video_id: &str) {
+        if self.lib.has_video_id(video_id).unwrap_or(false) {
+            self.banner("That song is already in your library.");
+            return;
+        }
+        if self.jobs.iter().any(|j| j.video_id == video_id && !j.state.is_finished()) {
+            self.banner("That song is already downloading.");
+            return;
+        }
+        let title = self
+            .results
+            .iter()
+            .find(|r| r.video_id == video_id)
+            .map(|r| r.title.clone())
+            .unwrap_or_else(|| video_id.to_string());
+        self.jobs.retain(|j| j.video_id != video_id);
+        self.jobs.push(Job { video_id: video_id.to_string(), title, state: JobState::Queued });
+        let _ = self.net.send(NetCmd::Download {
+            video_id: video_id.to_string(),
+            out_dir: self.download_dir.clone(),
+        });
+        self.push_results();
+        self.banner("Download started. See the Downloads tab for progress.");
+    }
+
+    fn set_job_state(&mut self, video_id: &str, state: JobState) {
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.video_id == video_id) {
+            job.state = state;
+        }
+    }
+
+    // ---- message handling ------------------------------------------------
+
+    fn handle(&mut self, msg: Msg) {
+        match msg {
+            Msg::Audio(AudioEvent::Position { generation, ms }) if generation == self.generation => {
+                self.position_ms = ms;
+                if let Some(ui) = self.ui() {
+                    ui.set_position_ms(ms as f32);
+                    ui.set_position_text(format_duration(ms).into());
+                }
+            }
+            Msg::Audio(AudioEvent::Ended { generation }) if generation == self.generation => {
+                self.on_track_ended();
+            }
+            Msg::Audio(AudioEvent::Error { generation, message, fatal }) if generation == self.generation => {
+                self.banner(message);
+                if fatal {
+                    self.playing = false;
+                    self.ended = true;
+                    if let Some(ui) = self.ui() {
+                        ui.set_is_playing(false);
+                    }
+                }
+            }
+            Msg::Audio(_) => {} // stale event from a track we already replaced
+
+            Msg::SearchDone(result) => {
+                if let Some(ui) = self.ui() {
+                    ui.set_searching(false);
+                }
+                match result {
+                    Ok(results) => {
+                        if results.is_empty() {
+                            self.banner("No results.");
+                        }
+                        self.results = results;
+                        self.push_results();
+                    }
+                    Err(e) => self.banner(format!("Search failed: {e}")),
+                }
+            }
+
+            Msg::Job { video_id, state } => {
+                self.set_job_state(&video_id, state);
+                if self.view == 3 {
+                    self.push_jobs();
+                }
+            }
+
+            Msg::JobDone { video_id, result } => {
+                match result {
+                    Ok(path) => {
+                        self.set_job_state(&video_id, JobState::Indexing);
+                        let mut meta = player_library::read_metadata(&path);
+                        meta.video_id = Some(video_id.clone());
+                        match self.lib.upsert_track(&meta) {
+                            Ok(_) => self.set_job_state(&video_id, JobState::Done { path }),
+                            Err(e) => self.set_job_state(
+                                &video_id,
+                                JobState::Failed { reason: format!("saved, but indexing failed: {e}") },
+                            ),
+                        }
+                    }
+                    Err(e) => self.set_job_state(&video_id, JobState::Failed { reason: e.to_string() }),
+                }
+                self.push_jobs();
+                self.push_results();
+                if matches!(self.view, 0 | 1 | 4) {
+                    self.refresh_tracks();
+                }
+            }
+
+            Msg::ScanDone { result, announce } => {
+                match result {
+                    Ok(n) => {
+                        if announce {
+                            self.banner(format!("Scan complete: {n} files indexed."));
+                        }
+                    }
+                    Err(e) => self.banner(format!("Scan failed: {e}")),
+                }
+                if matches!(self.view, 0 | 1 | 4) {
+                    self.refresh_tracks();
+                }
+            }
+
+            Msg::Banner(text) => self.banner(text),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Startup
+// ---------------------------------------------------------------------------
+
+fn app_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1)
+}
+
+fn main() -> Result<(), slint::PlatformError> {
+    let music_dir = directories::UserDirs::new()
+        .and_then(|u| u.audio_dir().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("Music"));
+    let download_dir = music_dir.join("RustPlayer");
+    let db_path = directories::ProjectDirs::from("", "", "RustPlayer")
+        .map(|d| d.data_dir().join("library.db"))
+        .unwrap_or_else(|| PathBuf::from("library.db"));
+
+    let lib = Library::open(&db_path)
+        .map_err(|e| slint::PlatformError::Other(format!("cannot open library: {e}")))?;
+
+    let ui = AppWindow::new()?;
+    let audio = AudioEngine::spawn(|event| dispatch(Msg::Audio(event)));
+    let net = spawn_net_thread(app_dir());
+
+    let app = App {
+        ui: ui.as_weak(),
+        lib,
+        audio,
+        net,
+        queue: Queue::new(seed()),
+        music_dir,
+        download_dir,
+        db_path,
+        view: 0,
+        filter: String::new(),
+        selected_playlist: None,
+        displayed: Vec::new(),
+        now: None,
+        generation: 0,
+        playing: false,
+        ended: false,
+        position_ms: 0,
+        results: Vec::new(),
+        jobs: Vec::new(),
+    };
+    APP.with(|cell| *cell.borrow_mut() = Some(app));
+
+    // ---- wire UI callbacks -------------------------------------------------
+    ui.on_play_track(|i| {
+        with_app(|a| a.play_index(i.max(0) as usize));
+    });
+    ui.on_toggle_play(|| {
+        with_app(|a| a.toggle_play());
+    });
+    ui.on_next(|| {
+        with_app(|a| a.next());
+    });
+    ui.on_prev(|| {
+        with_app(|a| a.prev());
+    });
+    ui.on_seek(|ms| {
+        with_app(|a| a.seek(ms.max(0.0) as u64));
+    });
+    ui.on_set_volume(|v| {
+        with_app(|a| a.audio.send(AudioCmd::SetVolume(v)));
+    });
+    ui.on_toggle_shuffle(|| {
+        with_app(|a| a.toggle_shuffle());
+    });
+    ui.on_cycle_repeat(|| {
+        with_app(|a| a.cycle_repeat());
+    });
+    ui.on_toggle_like(|id| {
+        with_app(|a| a.toggle_like(id as i64));
+    });
+    ui.on_add_to_playlist(|track, playlist| {
+        with_app(|a| a.add_to_playlist(track as i64, playlist as i64));
+    });
+    ui.on_remove_from_playlist(|track| {
+        with_app(|a| a.remove_from_playlist(track as i64));
+    });
+    ui.on_navigate(|view| {
+        with_app(|a| a.set_view(view));
+    });
+    ui.on_open_playlist(|id| {
+        with_app(|a| a.open_playlist(id as i64));
+    });
+    ui.on_create_playlist(|name| {
+        with_app(|a| a.create_playlist(name.as_str()));
+    });
+    ui.on_delete_playlist(|id| {
+        with_app(|a| a.delete_playlist(id as i64));
+    });
+    ui.on_filter_changed(|text| {
+        with_app(|a| {
+            a.filter = text.to_string();
+            a.refresh_tracks();
+        });
+    });
+    ui.on_search_youtube(|q| {
+        with_app(|a| a.search_youtube(q.as_str()));
+    });
+    ui.on_download(|id| {
+        with_app(|a| a.start_download(id.as_str()));
+    });
+    ui.on_cancel_job(|id| {
+        with_app(|a| {
+            let _ = a.net.send(NetCmd::Cancel(id.to_string()));
+        });
+    });
+    ui.on_clear_finished(|| {
+        with_app(|a| {
+            a.jobs.retain(|j| !j.state.is_finished());
+            a.push_jobs();
+        });
+    });
+    ui.on_rescan(|| {
+        with_app(|a| a.rescan(true));
+    });
+    ui.on_update_ytdlp(|| {
+        with_app(|a| {
+            a.banner("Updating yt-dlp...");
+            let _ = a.net.send(NetCmd::UpdateYtdlp);
+        });
+    });
+
+    // ---- first paint, then index the music folder in the background ----------
+    with_app(|a| {
+        a.push_playlists();
+        a.set_view(0);
+        a.rescan(false);
+    });
+
+    ui.run()
+}

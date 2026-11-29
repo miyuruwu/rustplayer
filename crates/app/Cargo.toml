@@ -1,0 +1,24 @@
+[package]
+name = "player-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A desktop music player with a local library and optional YouTube audio downloads"
+build = "build.rs"
+
+[[bin]]
+name = "rustplayer"
+path = "src/main.rs"
+
+[dependencies]
+player-core = { path = "../core" }
+player-audio = { path = "../audio" }
+player-library = { path = "../library" }
+player-downloader = { path = "../downloader" }
+# Software renderer + winit: no GPU context, which keeps RAM and startup low.
+slint = { version = "1.19", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2"] }
+tokio.workspace = true
+directories = "6"
+
+[build-dependencies]
+slint-build = "1.19"

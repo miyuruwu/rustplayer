@@ -1,0 +1,655 @@
+import { LineEdit, ListView } from "std-widgets.slint";
+
+export struct TrackRow {
+    id: int,
+    title: string,
+    artist: string,
+    duration: string,
+    liked: bool,
+    playing: bool,
+}
+
+export struct SearchRow {
+    video_id: string,
+    title: string,
+    channel: string,
+    duration: string,
+    saved: bool,
+}
+
+export struct JobRow {
+    video_id: string,
+    title: string,
+    status: string,
+    percent: float,
+    failed: bool,
+    finished: bool,
+}
+
+export struct PlaylistRow {
+    id: int,
+    name: string,
+}
+
+// ---------------------------------------------------------------- widgets --
+
+component NavButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    callback clicked();
+    height: 36px;
+    border-radius: 6px;
+    background: root.active ? #2a2f3b : ta.has-hover ? #20242e : transparent;
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        Text {
+            text: root.text;
+            color: root.active ? #ffffff : #aab0bc;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+component Pill inherits Rectangle {
+    in property <string> text;
+    in property <bool> highlighted;
+    in property <bool> enabled: true;
+    in property <bool> danger;
+    callback clicked();
+    height: 30px;
+    min-width: label.preferred-width + 24px;
+    border-radius: 15px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: root.danger ? (ta.has-hover ? #5c2b2b : #4a2323)
+        : root.highlighted ? (ta.has-hover ? #22c55e : #1db954)
+        : (ta.has-hover ? #333948 : #2a2f3b);
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+    label := Text {
+        text: root.text;
+        color: root.highlighted ? #08130c : #e8eaed;
+        font-size: 13px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Horizontal bar used for both seeking and volume.
+component Bar inherits Rectangle {
+    in property <float> value;           // 0..1
+    callback moved(float);               // while dragging
+    callback committed(float);           // on release
+    property <float> drag: -1;
+    height: 20px;
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        height: 6px;
+        border-radius: 3px;
+        background: #3a3f4b;
+        Rectangle {
+            x: 0px;
+            width: parent.width * clamp(root.drag >= 0 ? root.drag : root.value, 0, 1);
+            border-radius: 3px;
+            background: #1db954;
+        }
+    }
+    TouchArea {
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) {
+                root.committed(clamp(self.mouse-x / self.width, 0, 1));
+                root.drag = -1;
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.drag = clamp(self.mouse-x / self.width, 0, 1);
+                root.moved(root.drag);
+            }
+        }
+    }
+}
+
+component TrackItem inherits Rectangle {
+    in property <TrackRow> item;
+    callback play();
+    callback like();
+    callback add();
+    callback remove();
+    in property <bool> can-remove;
+    height: 48px;
+    border-radius: 6px;
+    background: row_ta.has-hover ? #232733 : root.item.playing ? #1a2a21 : transparent;
+    row_ta := TouchArea {
+        clicked => { root.play(); }
+    }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 10px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text {
+                text: root.item.title;
+                color: root.item.playing ? #1db954 : #f1f3f5;
+                font-size: 14px;
+                overflow: elide;
+            }
+            Text {
+                text: root.item.artist;
+                color: #8b93a1;
+                font-size: 12px;
+                overflow: elide;
+            }
+        }
+        Text {
+            text: root.item.duration;
+            color: #8b93a1;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+        Pill {
+            text: root.item.liked ? "Liked" : "Like";
+            highlighted: root.item.liked;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.like(); }
+        }
+        Pill {
+            text: "+ Playlist";
+            y: (parent.height - self.height) / 2;
+            clicked => { root.add(); }
+        }
+        if root.can-remove: Pill {
+            text: "Remove";
+            danger: true;
+            y: (parent.height - self.height) / 2;
+            clicked => { root.remove(); }
+        }
+    }
+}
+
+// -------------------------------------------------------------- main window --
+
+export component AppWindow inherits Window {
+    title: "Rust Player";
+    min-width: 860px;
+    min-height: 520px;
+    preferred-width: 1080px;
+    preferred-height: 680px;
+    background: #12141a;
+    default-font-size: 14px;
+
+    // 0 library, 1 liked, 2 search, 3 downloads, 4 playlist
+    in-out property <int> view: 0;
+    in property <int> selected-playlist: -1;
+    in property <string> list-title;
+    in property <string> banner;
+    in property <bool> searching;
+    in property <bool> has-finished-jobs;
+
+    in property <[TrackRow]> tracks;
+    in property <[SearchRow]> results;
+    in property <[JobRow]> jobs;
+    in property <[PlaylistRow]> playlists;
+
+    in property <string> now-title;
+    in property <string> now-artist;
+    in property <bool> is-playing;
+    in property <float> position-ms;
+    in property <float> duration-ms;
+    in property <string> position-text: "0:00";
+    in property <string> duration-text: "0:00";
+    in property <int> repeat-mode;
+    in property <bool> shuffle;
+    in-out property <float> volume: 0.8;
+    in-out property <int> menu-track: -1;
+
+    callback play-track(int);
+    callback toggle-play();
+    callback next();
+    callback prev();
+    callback seek(float);
+    callback set-volume(float);
+    callback toggle-shuffle();
+    callback cycle-repeat();
+    callback toggle-like(int);
+    callback add-to-playlist(int, int);
+    callback remove-from-playlist(int);
+    callback navigate(int);
+    callback open-playlist(int);
+    callback create-playlist(string);
+    callback delete-playlist(int);
+    callback filter-changed(string);
+    callback search-youtube(string);
+    callback download(string);
+    callback cancel-job(string);
+    callback clear-finished();
+    callback rescan();
+    callback update-ytdlp();
+
+    VerticalLayout {
+        HorizontalLayout {
+            vertical-stretch: 1;
+
+            // ---- sidebar -------------------------------------------------
+            Rectangle {
+                width: 220px;
+                background: #171a21;
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 4px;
+                    Text {
+                        text: "Rust Player";
+                        font-size: 18px;
+                        font-weight: 700;
+                        color: #ffffff;
+                    }
+                    Rectangle { height: 10px; }
+                    NavButton {
+                        text: "Library";
+                        active: root.view == 0;
+                        clicked => { root.navigate(0); }
+                    }
+                    NavButton {
+                        text: "Liked songs";
+                        active: root.view == 1;
+                        clicked => { root.navigate(1); }
+                    }
+                    NavButton {
+                        text: "Search YouTube";
+                        active: root.view == 2;
+                        clicked => { root.navigate(2); }
+                    }
+                    NavButton {
+                        text: "Downloads";
+                        active: root.view == 3;
+                        clicked => { root.navigate(3); }
+                    }
+                    Rectangle { height: 10px; }
+                    Text {
+                        text: "PLAYLISTS";
+                        font-size: 11px;
+                        color: #6f7684;
+                        horizontal-alignment: left;
+                    }
+                    ListView {
+                        vertical-stretch: 1;
+                        for p in root.playlists: NavButton {
+                            text: p.name;
+                            active: root.view == 4 && root.selected-playlist == p.id;
+                            clicked => { root.open-playlist(p.id); }
+                        }
+                    }
+                    new_name := LineEdit {
+                        placeholder-text: "New playlist name";
+                        accepted(t) => {
+                            root.create-playlist(t);
+                            self.text = "";
+                        }
+                    }
+                    Pill {
+                        text: "Create playlist";
+                        clicked => {
+                            root.create-playlist(new_name.text);
+                            new_name.text = "";
+                        }
+                    }
+                }
+            }
+
+            // ---- content -------------------------------------------------
+            VerticalLayout {
+                horizontal-stretch: 1;
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: root.list-title;
+                        font-size: 22px;
+                        font-weight: 700;
+                        color: #ffffff;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    if root.view == 0: Pill {
+                        text: "Rescan folder";
+                        clicked => { root.rescan(); }
+                    }
+                    if root.view == 3 && root.has-finished-jobs: Pill {
+                        text: "Clear finished";
+                        clicked => { root.clear-finished(); }
+                    }
+                    if root.view == 2: Pill {
+                        text: "Update yt-dlp";
+                        clicked => { root.update-ytdlp(); }
+                    }
+                    if root.view == 4: Pill {
+                        text: "Delete playlist";
+                        danger: true;
+                        clicked => { root.delete-playlist(root.selected-playlist); }
+                    }
+                }
+
+                if root.banner != "": Rectangle {
+                    height: 34px;
+                    border-radius: 6px;
+                    background: #2a2330;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        Text {
+                            text: root.banner;
+                            color: #f0c36d;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                // Library / liked / playlist
+                if root.view == 0 || root.view == 1 || root.view == 4: VerticalLayout {
+                    spacing: 10px;
+                    if root.view == 0: LineEdit {
+                        placeholder-text: "Filter by title, artist or album";
+                        edited(t) => { root.filter-changed(t); }
+                    }
+                    if root.tracks.length == 0: Text {
+                        text: root.view == 0 ? "No songs yet. Search YouTube to download some, or put audio files in your music folder and press Rescan."
+                            : root.view == 1 ? "Songs you like will show up here."
+                            : "This playlist is empty. Use \"+ Playlist\" on a song to add it.";
+                        color: #8b93a1;
+                        wrap: word-wrap;
+                    }
+                    ListView {
+                        vertical-stretch: 1;
+                        for t[i] in root.tracks: TrackItem {
+                            item: t;
+                            can-remove: root.view == 4;
+                            play => { root.play-track(i); }
+                            like => { root.toggle-like(t.id); }
+                            add => { root.menu-track = t.id; }
+                            remove => { root.remove-from-playlist(t.id); }
+                        }
+                    }
+                }
+
+                // Search
+                if root.view == 2: VerticalLayout {
+                    spacing: 10px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        search_box := LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "Search YouTube by song name";
+                            accepted(t) => { root.search-youtube(t); }
+                        }
+                        Pill {
+                            text: root.searching ? "Searching..." : "Search";
+                            highlighted: true;
+                            enabled: !root.searching;
+                            clicked => { root.search-youtube(search_box.text); }
+                        }
+                    }
+                    ListView {
+                        vertical-stretch: 1;
+                        for r in root.results: Rectangle {
+                            height: 56px;
+                            border-radius: 6px;
+                            background: r_ta.has-hover ? #232733 : transparent;
+                            r_ta := TouchArea { }
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 10px;
+                                spacing: 10px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: r.title;
+                                        color: #f1f3f5;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: r.channel;
+                                        color: #8b93a1;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                    }
+                                }
+                                Text {
+                                    text: r.duration;
+                                    color: #8b93a1;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                Pill {
+                                    text: r.saved ? "In library" : "Download";
+                                    highlighted: !r.saved;
+                                    enabled: !r.saved;
+                                    y: (parent.height - self.height) / 2;
+                                    clicked => { root.download(r.video_id); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Downloads
+                if root.view == 3: VerticalLayout {
+                    spacing: 8px;
+                    if root.jobs.length == 0: Text {
+                        text: "No downloads yet.";
+                        color: #8b93a1;
+                    }
+                    ListView {
+                        vertical-stretch: 1;
+                        for j in root.jobs: Rectangle {
+                            height: 64px;
+                            border-radius: 6px;
+                            background: #1a1d25;
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 4px;
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: j.title;
+                                        color: #f1f3f5;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: j.status;
+                                        color: j.failed ? #ff7b7b : #8b93a1;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                    }
+                                    Rectangle {
+                                        height: 4px;
+                                        border-radius: 2px;
+                                        background: #2a2f3b;
+                                        Rectangle {
+                                            x: 0px;
+                                            width: parent.width * clamp(j.percent / 100, 0, 1);
+                                            border-radius: 2px;
+                                            background: j.failed ? #ff7b7b : #1db954;
+                                        }
+                                    }
+                                }
+                                if !j.finished: Pill {
+                                    text: "Cancel";
+                                    danger: true;
+                                    y: (parent.height - self.height) / 2;
+                                    clicked => { root.cancel-job(j.video_id); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- now playing bar ---------------------------------------------
+        Rectangle {
+            height: 96px;
+            background: #171a21;
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 20px;
+
+                VerticalLayout {
+                    width: 240px;
+                    alignment: center;
+                    Text {
+                        text: root.now-title == "" ? "Nothing playing" : root.now-title;
+                        color: #ffffff;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.now-artist;
+                        color: #8b93a1;
+                        font-size: 12px;
+                        overflow: elide;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 8px;
+                        Pill {
+                            text: "Shuffle";
+                            highlighted: root.shuffle;
+                            clicked => { root.toggle-shuffle(); }
+                        }
+                        Pill {
+                            text: "Prev";
+                            clicked => { root.prev(); }
+                        }
+                        Pill {
+                            text: root.is-playing ? "Pause" : "Play";
+                            highlighted: true;
+                            min-width: 80px;
+                            clicked => { root.toggle-play(); }
+                        }
+                        Pill {
+                            text: "Next";
+                            clicked => { root.next(); }
+                        }
+                        Pill {
+                            text: root.repeat-mode == 0 ? "Repeat: off"
+                                : root.repeat-mode == 1 ? "Repeat: all" : "Repeat: one";
+                            highlighted: root.repeat-mode != 0;
+                            clicked => { root.cycle-repeat(); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text {
+                            text: root.position-text;
+                            color: #8b93a1;
+                            font-size: 12px;
+                            width: 44px;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
+                        Bar {
+                            horizontal-stretch: 1;
+                            value: root.duration-ms > 0 ? root.position-ms / root.duration-ms : 0;
+                            committed(v) => { root.seek(v * root.duration-ms); }
+                        }
+                        Text {
+                            text: root.duration-text;
+                            color: #8b93a1;
+                            font-size: 12px;
+                            width: 44px;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    width: 160px;
+                    alignment: center;
+                    spacing: 4px;
+                    Text {
+                        text: "Volume";
+                        color: #8b93a1;
+                        font-size: 12px;
+                    }
+                    Bar {
+                        value: root.volume;
+                        moved(v) => {
+                            root.volume = v;
+                            root.set-volume(v);
+                        }
+                        committed(v) => {
+                            root.volume = v;
+                            root.set-volume(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- "add to playlist" overlay (must be last so it draws on top) -------
+    if root.menu-track >= 0: Rectangle {
+        background: #000000b0;
+        TouchArea {
+            clicked => { root.menu-track = -1; }
+        }
+        Rectangle {
+            width: 340px;
+            height: 360px;
+            border-radius: 10px;
+            background: #1f232d;
+            TouchArea { }
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+                Text {
+                    text: "Add to playlist";
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: #ffffff;
+                }
+                if root.playlists.length == 0: Text {
+                    text: "Create a playlist in the sidebar first.";
+                    color: #8b93a1;
+                    wrap: word-wrap;
+                }
+                ListView {
+                    vertical-stretch: 1;
+                    for p in root.playlists: NavButton {
+                        text: p.name;
+                        clicked => {
+                            root.add-to-playlist(root.menu-track, p.id);
+                            root.menu-track = -1;
+                        }
+                    }
+                }
+                Pill {
+                    text: "Cancel";
+                    clicked => { root.menu-track = -1; }
+                }
+            }
+        }
+    }
+}
