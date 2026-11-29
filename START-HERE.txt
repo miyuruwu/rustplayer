@@ -25,6 +25,8 @@ YouTube downloads are saved in the RustPlayer subfolder of your Music folder.
 Play online streams audio using yt-dlp and FFmpeg. Clear Skip non-music parts
 to hear the full video. Download all queues the available YouTube tracks
 from the current search or imported playlist.
+Use Delete download on a saved YouTube song to remove its file from this
+computer. The YouTube entry remains in playlists.
 
 Rust Player is licensed under the GNU General Public License version 3 only.
 See LICENSE and the source archive on the GitHub release page.

@@ -7,6 +7,7 @@ export struct TrackRow {
     duration: string,
     liked: bool,
     playing: bool,
+    downloaded: bool,
 }
 
 export struct SearchRow {
@@ -25,6 +26,7 @@ export struct JobRow {
     percent: float,
     failed: bool,
     finished: bool,
+    deletable: bool,
 }
 
 export struct PlaylistRow {
@@ -131,6 +133,7 @@ component TrackItem inherits Rectangle {
     callback like();
     callback add();
     callback remove();
+    callback delete-download();
     in property <bool> can-remove;
     height: 48px;
     border-radius: 6px;
@@ -184,6 +187,10 @@ component TrackItem inherits Rectangle {
             danger: true;
             y: (parent.height - self.height) / 2;
             clicked => { root.remove(); }
+        }
+        if root.item.downloaded: Button {
+            text: "Delete download…";
+            clicked => { root.delete-download(); }
         }
     }
 }
@@ -247,6 +254,8 @@ export component AppWindow inherits Window {
     callback add-to-playlist(int, int);
     callback choose-playlist(int);
     callback remove-from-playlist(int);
+    callback delete-download(int);
+    callback delete-download-job(string);
     callback navigate(int);
     callback open-playlist(int);
     callback create-playlist(string);
@@ -434,6 +443,7 @@ export component AppWindow inherits Window {
                             like => { root.toggle-like(t.id); }
                             add => { root.choose-playlist(t.id); }
                             remove => { root.remove-from-playlist(t.id); }
+                            delete-download => { root.delete-download(t.id); }
                         }
                     }
                     if root.view == 4 && root.missing-tracks.length > 0: VerticalLayout {
@@ -650,6 +660,10 @@ export component AppWindow inherits Window {
                                     danger: true;
                                     y: (parent.height - self.height) / 2;
                                     clicked => { root.cancel-job(j.video_id); }
+                                }
+                                if j.deletable: Button {
+                                    text: "Delete download…";
+                                    clicked => { root.delete-download-job(j.video_id); }
                                 }
                             }
                         }

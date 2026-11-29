@@ -20,6 +20,7 @@ use slint::{ComponentHandle, ModelRc, VecModel};
 use tokio::sync::{mpsc, watch};
 
 mod online_playback;
+mod delete_download;
 use online_playback::OnlinePlayback;
 
 // ---------------------------------------------------------------------------
@@ -296,6 +297,7 @@ impl App {
     fn push_tracks(&self) {
         let Some(ui) = self.ui() else { return };
         let now_id = self.now.as_ref().map(|t| t.id);
+        let downloaded = self.lib.downloaded_track_ids(&self.download_dir).unwrap_or_default();
         let rows: Vec<TrackRow> = self
             .displayed
             .iter()
@@ -306,6 +308,7 @@ impl App {
                 duration: format_duration(t.duration_ms).into(),
                 liked: t.liked,
                 playing: Some(t.id) == now_id,
+                downloaded: downloaded.contains(&t.id),
             })
             .collect();
         ui.set_tracks(ModelRc::new(VecModel::from(rows)));
@@ -343,6 +346,7 @@ impl App {
 
     fn push_jobs(&self) {
         let Some(ui) = self.ui() else { return };
+        let downloaded = self.lib.downloaded_track_ids(&self.download_dir).unwrap_or_default();
         let rows: Vec<JobRow> = self
             .jobs
             .iter()
@@ -359,6 +363,8 @@ impl App {
                 },
                 failed: matches!(j.state, JobState::Failed { .. }),
                 finished: j.state.is_finished(),
+                deletable: matches!(j.state, JobState::Done { .. }) && self.lib.download_track_id(&j.video_id)
+                    .ok().flatten().is_some_and(|id| downloaded.contains(&id)),
             })
             .collect();
         ui.set_has_finished_jobs(self.jobs.iter().any(|j| j.state.is_finished()));
@@ -1028,6 +1034,13 @@ fn run() -> Result<(), slint::PlatformError> {
     ui.on_choose_playlist(|track| { with_app(|a| a.choose_playlist(track)); });
     ui.on_remove_from_playlist(|track| {
         with_app(|a| a.remove_from_playlist(track as i64));
+    });
+    ui.on_delete_download(|track| delete_download::confirm_delete_download(track as i64));
+    ui.on_delete_download_job(|video_id| {
+        let track = with_app(|app| app.lib.download_track_id(video_id.as_str())).and_then(Result::ok).flatten();
+        if let Some(track) = track {
+            delete_download::confirm_delete_download(track);
+        }
     });
     ui.on_navigate(|view| {
         with_app(|a| a.set_view(view));

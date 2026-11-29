@@ -31,12 +31,14 @@ Use **Play online** to stream a YouTube search result or a YouTube track in an i
 
 **Download all** queues the current YouTube search results or the available YouTube tracks in an imported playlist. It skips songs already saved or queued and runs two downloads at a time. For imported tracks without a YouTube video ID, use **Find on YouTube** to choose the recording first.
 
+Use **Delete download…** on a downloaded song in the Library or Downloads to permanently delete its local file after confirmation. The song stays in playlists as a YouTube entry that you can stream or download again.
+
 ## Build and run
 
 Install the stable Rust toolchain with [rustup](https://rustup.rs/).
 
 - **Windows** — Use the MSVC Rust toolchain and install the Desktop development with C++ workload from the Visual Studio Build Tools.
-- **Ubuntu and Debian** — Install the build tools and desktop development headers with `sudo apt install build-essential pkg-config libasound2-dev libwayland-dev`. The music folder picker uses your desktop's file chooser via XDG Desktop Portal or Zenity.
+- **Ubuntu and Debian** — Install the build tools and desktop development headers with `sudo apt install build-essential pkg-config libasound2-dev libwayland-dev`. The music folder picker uses XDG Desktop Portal or Zenity. The download deletion confirmation uses Zenity.
 
 Run this command from the repository root.
 

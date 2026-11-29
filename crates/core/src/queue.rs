@@ -74,6 +74,33 @@ impl Queue {
         self.rebuild_order(Some(start));
     }
 
+    /// Remove a deleted track without rebuilding the playback order.
+    pub fn remove(&mut self, id: TrackId) {
+        if !self.ids.contains(&id) {
+            return;
+        }
+        let mut kept = 0;
+        let remap: Vec<_> = self.ids.iter().map(|&queued| {
+            (queued != id).then(|| {
+                let index = kept;
+                kept += 1;
+                index
+            })
+        }).collect();
+        self.ids.retain(|&queued| queued != id);
+        let mut index = 0;
+        let mut before_current = 0;
+        self.order.retain_mut(|entry| {
+            let position = index;
+            index += 1;
+            let Some(new_index) = remap[*entry] else { return false };
+            *entry = new_index;
+            before_current += usize::from(position < self.pos);
+            true
+        });
+        self.pos = before_current.min(self.order.len().saturating_sub(1));
+    }
+
     /// Toggle shuffle, keeping the current track playing.
     pub fn set_shuffle(&mut self, on: bool) {
         if self.shuffle == on {
@@ -250,5 +277,19 @@ mod tests {
         assert_eq!(q.current(), None);
         assert_eq!(q.next(true), None);
         assert_eq!(q.prev(), None);
+    }
+
+    #[test]
+    fn removing_tracks_preserves_current_song_and_remaining_shuffle_order() {
+        let mut q = q(5);
+        q.set_shuffle(true);
+        let expected: Vec<_> = q.order.iter().map(|&i| q.ids[i]).collect();
+        assert_eq!(q.next(true), Some(expected[1]));
+        q.remove(expected[0]);
+        q.remove(expected[2]);
+        assert_eq!(q.current(), Some(expected[1]));
+        assert_eq!(q.next(true), Some(expected[3]));
+        assert_eq!(q.next(true), Some(expected[4]));
+        assert_eq!(q.next(true), None);
     }
 }

@@ -1,6 +1,8 @@
 //! Local library: SQLite storage, tag reading, directory scanning.
 
 pub mod playlist_import;
+mod downloads;
+pub use downloads::Download;
 
 use std::path::{Path, PathBuf};
 
@@ -308,9 +310,12 @@ impl Library {
     pub fn scan_dir(&self, dir: &Path) -> Result<usize> {
         let mut files = Vec::new();
         collect_audio_files(dir, &mut files)?;
-        self.conn.execute_batch("BEGIN")?;
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let mut count = 0;
         for f in files {
+            if !f.is_file() {
+                continue;
+            }
             let meta = read_metadata(&f);
             match self.upsert_track(&meta) {
                 Ok(_) => count += 1,
