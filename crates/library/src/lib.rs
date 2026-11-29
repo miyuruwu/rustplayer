@@ -1,5 +1,7 @@
 //! Local library: SQLite storage, tag reading, directory scanning.
 
+pub mod playlist_import;
+
 use std::path::{Path, PathBuf};
 
 use lofty::file::{AudioFile, TaggedFileExt};
@@ -66,6 +68,17 @@ CREATE TABLE IF NOT EXISTS playlist_tracks (
     position    INTEGER NOT NULL,
     PRIMARY KEY (playlist_id, track_id)
 );
+CREATE TABLE IF NOT EXISTS imported_playlist_items (
+    playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+    position    INTEGER NOT NULL,
+    title       TEXT NOT NULL,
+    artist      TEXT NOT NULL,
+    album       TEXT NOT NULL,
+    video_id    TEXT,
+    track_id    INTEGER REFERENCES tracks(id) ON DELETE SET NULL,
+    PRIMARY KEY (playlist_id, position)
+);
+CREATE INDEX IF NOT EXISTS idx_imported_playlist_track ON imported_playlist_items(track_id);
 ";
 
 const TRACK_COLS: &str = "id, path, title, artist, album, duration_ms, liked";
@@ -204,6 +217,17 @@ impl Library {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    pub fn playlists_without_track(&self, track_id: TrackId) -> Result<Vec<Playlist>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, p.name FROM playlists p
+             WHERE NOT EXISTS (SELECT 1 FROM playlist_tracks WHERE playlist_id = p.id AND track_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM imported_playlist_items WHERE playlist_id = p.id AND track_id = ?1)
+             ORDER BY p.name COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([track_id], |row| Ok(Playlist { id: row.get(0)?, name: row.get(1)? }))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn rename_playlist(&self, id: i64, name: &str) -> Result<()> {
         self.conn
             .execute("UPDATE playlists SET name = ?2 WHERE id = ?1", params![id, name])?;
@@ -218,25 +242,46 @@ impl Library {
     pub fn add_to_playlist(&self, playlist_id: i64, track_id: TrackId) -> Result<()> {
         self.conn.execute(
             "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position)
-             VALUES (?1, ?2, COALESCE((SELECT MAX(position) + 1 FROM playlist_tracks WHERE playlist_id = ?1), 0))",
+             SELECT ?1, ?2, COALESCE((
+                SELECT MAX(position) + 1 FROM (
+                    SELECT position FROM playlist_tracks WHERE playlist_id = ?1
+                    UNION ALL
+                    SELECT position FROM imported_playlist_items WHERE playlist_id = ?1
+                )
+             ), 0)
+             WHERE NOT EXISTS (
+                SELECT 1 FROM imported_playlist_items WHERE playlist_id = ?1 AND track_id = ?2
+             )",
             params![playlist_id, track_id],
         )?;
         Ok(())
     }
 
     pub fn remove_from_playlist(&self, playlist_id: i64, track_id: TrackId) -> Result<()> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND track_id = ?2",
             params![playlist_id, track_id],
         )?;
+        tx.execute(
+            "DELETE FROM imported_playlist_items WHERE playlist_id = ?1 AND track_id = ?2",
+            params![playlist_id, track_id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn playlist_tracks(&self, playlist_id: i64) -> Result<Vec<Track>> {
         let mut stmt = self.conn.prepare(
             "SELECT t.id, t.path, t.title, t.artist, t.album, t.duration_ms, t.liked
-             FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id
-             WHERE pt.playlist_id = ?1 ORDER BY pt.position",
+             FROM (
+                SELECT track_id, MIN(position) AS position FROM (
+                    SELECT track_id, position FROM playlist_tracks WHERE playlist_id = ?1
+                    UNION ALL
+                    SELECT track_id, position FROM imported_playlist_items WHERE playlist_id = ?1 AND track_id IS NOT NULL
+                ) GROUP BY track_id
+             ) pt JOIN tracks t ON t.id = pt.track_id
+             ORDER BY pt.position",
         )?;
         let rows = stmt.query_map([playlist_id], row_to_track)?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)

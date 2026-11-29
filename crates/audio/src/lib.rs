@@ -12,12 +12,17 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
+
+mod online;
+pub use online::OnlineAudio;
+use online::StreamProcess;
 
 #[derive(Debug)]
 pub enum AudioCmd {
     /// Replace the current track. Starts playing unless `paused` is set.
     Load { generation: u64, path: PathBuf, paused: bool },
+    LoadOnline { generation: u64, input: OnlineAudio, position_ms: u64, paused: bool },
     Play,
     Pause,
     Seek { ms: u64 },
@@ -76,6 +81,7 @@ fn gain(slider: f32) -> f32 {
 struct State {
     sink: Option<MixerDeviceSink>,
     player: Option<Player>,
+    stream: Option<StreamProcess>,
     generation: u64,
     loaded: bool,
     slider_volume: f32,
@@ -91,17 +97,15 @@ impl State {
         Ok(self.sink.as_ref().expect("just set"))
     }
 
-    fn load(&mut self, generation: u64, path: PathBuf, paused: bool) -> Result<(), String> {
-        // Drop the old player first so the old track stops immediately.
+    fn stop(&mut self) {
         if let Some(p) = self.player.take() {
             p.stop();
         }
-        self.generation = generation;
+        self.stream = None;
         self.loaded = false;
+    }
 
-        let file = File::open(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-        let source = Decoder::try_from(file)
-            .map_err(|e| format!("cannot decode {}: {e}", path.display()))?;
+    fn play_source(&mut self, source: impl Source + Send + 'static, paused: bool) -> Result<(), String> {
         let volume = gain(self.slider_volume);
         let mixer = self.ensure_sink()?.mixer().clone();
         let player = Player::connect_new(&mixer);
@@ -114,16 +118,40 @@ impl State {
         self.loaded = true;
         Ok(())
     }
+
+    fn load(&mut self, generation: u64, path: PathBuf, paused: bool) -> Result<(), String> {
+        self.stop();
+        self.generation = generation;
+        let file = File::open(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        let source = Decoder::try_from(file)
+            .map_err(|e| format!("cannot decode {}: {e}", path.display()))?;
+        self.play_source(source, paused)
+    }
+
+    fn load_online(&mut self, generation: u64, input: OnlineAudio, position_ms: u64, paused: bool) -> Result<(), String> {
+        self.stop();
+        self.generation = generation;
+        let (stream, source) = StreamProcess::start(input, position_ms)?;
+        self.play_source(source, paused)?;
+        self.stream = Some(stream);
+        Ok(())
+    }
 }
 
 fn run(rx: mpsc::Receiver<AudioCmd>, on_event: impl Fn(AudioEvent)) {
-    let mut st = State { sink: None, player: None, generation: 0, loaded: false, slider_volume: 0.8 };
+    let mut st = State { sink: None, player: None, stream: None, generation: 0, loaded: false, slider_volume: 0.8 };
 
     loop {
-        match rx.recv_timeout(Duration::from_millis(250)) {
+        let tick_ms = if st.stream.is_some() { 75 } else { 250 };
+        match rx.recv_timeout(Duration::from_millis(tick_ms)) {
             Ok(AudioCmd::Load { generation, path, paused }) => {
                 if let Err(message) = st.load(generation, path, paused) {
                     tracing::warn!("{message}");
+                    on_event(AudioEvent::Error { generation, message, fatal: true });
+                }
+            }
+            Ok(AudioCmd::LoadOnline { generation, input, position_ms, paused }) => {
+                if let Err(message) = st.load_online(generation, input, position_ms, paused) {
                     on_event(AudioEvent::Error { generation, message, fatal: true });
                 }
             }
@@ -154,12 +182,7 @@ fn run(rx: mpsc::Receiver<AudioCmd>, on_event: impl Fn(AudioEvent)) {
                     p.set_volume(gain(st.slider_volume));
                 }
             }
-            Ok(AudioCmd::Stop) => {
-                if let Some(p) = st.player.take() {
-                    p.stop();
-                }
-                st.loaded = false;
-            }
+            Ok(AudioCmd::Stop) => st.stop(),
             Ok(AudioCmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -168,12 +191,20 @@ fn run(rx: mpsc::Receiver<AudioCmd>, on_event: impl Fn(AudioEvent)) {
         if st.loaded {
             if let Some(p) = &st.player {
                 if p.empty() {
+                    let failed = st.stream.take().is_some_and(|mut stream| stream.failed());
                     st.loaded = false;
-                    on_event(AudioEvent::Ended { generation: st.generation });
+                    if failed {
+                        on_event(AudioEvent::Error {
+                            generation: st.generation, fatal: true,
+                            message: "The YouTube audio stream stopped. Try playing the song again.".into(),
+                        });
+                    } else {
+                        on_event(AudioEvent::Ended { generation: st.generation });
+                    }
                 } else if !p.is_paused() {
                     on_event(AudioEvent::Position {
                         generation: st.generation,
-                        ms: p.get_pos().as_millis() as u64,
+                        ms: st.stream.as_ref().map_or_else(|| p.get_pos().as_millis() as u64, StreamProcess::position_ms),
                     });
                 }
             }

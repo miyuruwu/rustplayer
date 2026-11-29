@@ -10,6 +10,15 @@ Rust Player is a lightweight desktop music player built in Rust with Slint. It s
 
 Rust Player checks your Music folder automatically. If your songs are elsewhere, click **Add music folder…** in the Library and choose the folder that contains them. Click a song to play it. When you add more files to one of those folders, click **Refresh library**. The app remembers the folders you add and leaves your music files where they are.
 
+### Import Spotify and YouTube Music playlists
+
+Click **Import playlists…** in the sidebar.
+
+- **Spotify** — Request your [Spotify account data](https://www.spotify.com/account/privacy/). Extract the downloaded ZIP and choose a `Playlist*.json` file. You can also import a CSV with track and artist columns, such as `Track Name` and `Artist Name(s)`.
+- **YouTube Music** — Paste a public or unlisted playlist link. This uses the optional `yt-dlp` tool below. For private playlists, extract your [Google Takeout](https://takeout.google.com/) export of YouTube and YouTube Music and choose the playlist's video CSV.
+
+Rust Player creates local playlists and matches songs by YouTube video ID or song title and artist. Unmatched songs stay visible under **Missing from your music library**. Choose an audio file you already have for any missing song, or add its folder to your library for automatic matching. The import copies playlist information. Playable audio comes from your local library or an explicit download.
+
 ### Optional YouTube features
 
 Install [yt-dlp](https://github.com/yt-dlp/yt-dlp/releases) for search. For audio downloads, also install [FFmpeg and FFprobe](https://ffmpeg.org/download.html). On Windows, create a folder called `tools` beside `rustplayer.exe` and put `yt-dlp.exe`, `ffmpeg.exe`, and `ffprobe.exe` inside it. If you installed the tools with a package manager that puts them on your `PATH`, Rust Player picks them up automatically.
@@ -17,6 +26,10 @@ Install [yt-dlp](https://github.com/yt-dlp/yt-dlp/releases) for search. For audi
 YouTube downloads also need a JavaScript runtime for `yt-dlp`. Its setup guide recommends Deno, which `yt-dlp` finds on your `PATH`. [yt-dlp setup guide](https://github.com/yt-dlp/yt-dlp/wiki/EJS)
 
 Use the download feature for content you have permission to download. If YouTube changes break integration, update `yt-dlp` using the app's **Update yt-dlp** button or the package manager you installed it with.
+
+Use **Play online** to stream a YouTube search result or a YouTube track in an imported playlist. Online playback uses `yt-dlp` and FFmpeg. **Skip non-music parts (SponsorBlock)** skips community-marked sponsor breaks and non-music sections such as talking and skits. You can turn it off in **Search YouTube** or from the player while streaming.
+
+**Download all** queues the current YouTube search results or the available YouTube tracks in an imported playlist. It skips songs already saved or queued and runs two downloads at a time. For imported tracks without a YouTube video ID, use **Find on YouTube** to choose the recording first.
 
 ## Build and run
 
@@ -49,6 +62,8 @@ The executable is `target/release/rustplayer.exe` on Windows and `target/release
 | `player-app` | Slint interface and application wiring |
 
 Run `cargo test --workspace --locked` to test the workspace. See [CONTRIBUTING.md](CONTRIBUTING.md) for pull requests and bug reports.
+
+Rust Player's manual review for unmatched songs follows the same principle as the [playlist transfer workflow in ytm-rs](https://github.com/grapedjuice/ytm-rs/blob/b76ce7c777dc976ec6f32289866c603fd5af6b3c/src/transfer/mod.rs).
 
 ## License
 

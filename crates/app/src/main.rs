@@ -7,17 +7,20 @@
 slint::include_modules!();
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use player_audio::{AudioCmd, AudioEngine, AudioEvent};
 use player_core::queue::Queue;
-use player_core::{format_duration, JobState, RepeatMode, SearchResult, Track};
+use player_core::{format_duration, ImportedPlaylist, ImportedTrack, JobState, RepeatMode, SearchResult, Track};
 use player_downloader::{AudioFormat, DownloadError, Tools};
 use player_library::Library;
 use slint::{ComponentHandle, ModelRc, VecModel};
 use tokio::sync::{mpsc, watch};
+
+mod online_playback;
+use online_playback::OnlinePlayback;
 
 // ---------------------------------------------------------------------------
 // Cross-thread messages
@@ -25,7 +28,9 @@ use tokio::sync::{mpsc, watch};
 
 enum Msg {
     Audio(AudioEvent),
+    OnlineReady { generation: u64, result: Result<player_downloader::YoutubeAudio, DownloadError> },
     SearchDone(Result<Vec<SearchResult>, String>),
+    ImportDone(Result<Vec<i64>, String>),
     Job { video_id: String, state: JobState },
     JobDone { video_id: String, result: Result<PathBuf, DownloadError> },
     ScanDone { result: Result<(usize, usize), String>, announce: bool },
@@ -58,8 +63,9 @@ fn dispatch(msg: Msg) {
 
 enum NetCmd {
     Search(String),
-    Download { video_id: String, out_dir: PathBuf },
-    Cancel(String),
+    ResolveOnline { generation: u64, video_id: String, mark_segments: bool, cancel: watch::Receiver<()> },
+    ReadPlaylist { link: String, db: PathBuf },
+    Download { video_id: String, out_dir: PathBuf, cancel: watch::Receiver<bool> },
     UpdateYtdlp,
 }
 
@@ -73,7 +79,6 @@ fn spawn_net_thread(app_dir: PathBuf) -> mpsc::UnboundedSender<NetCmd> {
                 .build()
                 .expect("failed to start tokio runtime");
             rt.block_on(async move {
-                let mut cancels: HashMap<String, watch::Sender<bool>> = HashMap::new();
                 while let Some(cmd) = rx.recv().await {
                     // Locate tools per command so dropping yt-dlp into `tools/`
                     // works without restarting the app.
@@ -90,9 +95,35 @@ fn spawn_net_thread(app_dir: PathBuf) -> mpsc::UnboundedSender<NetCmd> {
                                 dispatch(Msg::SearchDone(result));
                             });
                         }
-                        NetCmd::Download { video_id, out_dir } => {
-                            let (cancel_tx, cancel_rx) = watch::channel(false);
-                            cancels.insert(video_id.clone(), cancel_tx);
+                        NetCmd::ResolveOnline { generation, video_id, mark_segments, mut cancel } => {
+                            tokio::spawn(async move {
+                                let result = match tools {
+                                    Ok(tools) => tokio::select! {
+                                        _ = cancel.changed() => return,
+                                        result = player_downloader::resolve_audio(&tools, &video_id, mark_segments) => result,
+                                    },
+                                    Err(error) => Err(error),
+                                };
+                                dispatch(Msg::OnlineReady { generation, result });
+                            });
+                        }
+                        NetCmd::ReadPlaylist { link, db } => {
+                            tokio::spawn(async move {
+                                let playlist = match tools {
+                                    Ok(tools) => player_downloader::read_youtube_playlist(&tools, &link).await,
+                                    Err(error) => Err(error),
+                                };
+                                match playlist {
+                                    Ok(playlist) => {
+                                        tokio::task::spawn_blocking(move || {
+                                            dispatch(Msg::ImportDone(save_import(&db, &[playlist])));
+                                        });
+                                    }
+                                    Err(error) => dispatch(Msg::ImportDone(Err(error.to_string()))),
+                                }
+                            });
+                        }
+                        NetCmd::Download { video_id, out_dir, cancel } => {
                             tokio::spawn(async move {
                                 let result = match tools {
                                     Ok(t) => {
@@ -103,7 +134,7 @@ fn spawn_net_thread(app_dir: PathBuf) -> mpsc::UnboundedSender<NetCmd> {
                                             &out_dir,
                                             AudioFormat::Mp3,
                                             move |state| dispatch(Msg::Job { video_id: id.clone(), state }),
-                                            cancel_rx,
+                                            cancel,
                                         )
                                         .await
                                     }
@@ -111,11 +142,6 @@ fn spawn_net_thread(app_dir: PathBuf) -> mpsc::UnboundedSender<NetCmd> {
                                 };
                                 dispatch(Msg::JobDone { video_id, result });
                             });
-                        }
-                        NetCmd::Cancel(video_id) => {
-                            if let Some(tx) = cancels.remove(&video_id) {
-                                let _ = tx.send(true);
-                            }
                         }
                         NetCmd::UpdateYtdlp => {
                             tokio::spawn(async move {
@@ -164,6 +190,8 @@ struct App {
     displayed: Vec<Track>,
 
     now: Option<Track>,
+    online: Option<OnlinePlayback>,
+    skip_non_music: bool,
     generation: u64,
     playing: bool,
     ended: bool,
@@ -171,6 +199,9 @@ struct App {
 
     results: Vec<SearchResult>,
     jobs: Vec<Job>,
+    queued_downloads: VecDeque<String>,
+    active_downloads: HashMap<String, watch::Sender<bool>>,
+    missing_playlist_tracks: Vec<(i64, ImportedTrack)>,
 }
 
 impl App {
@@ -193,6 +224,7 @@ impl App {
             1 => "Liked songs".to_string(),
             2 => "Search YouTube".to_string(),
             3 => "Downloads".to_string(),
+            5 => "Import playlists".to_string(),
             _ => self
                 .lib
                 .playlists()
@@ -210,7 +242,8 @@ impl App {
         match view {
             0 | 1 | 4 => self.refresh_tracks(),
             2 => self.push_results(),
-            _ => self.push_jobs(),
+            3 => self.push_jobs(),
+            _ => {}
         }
     }
 
@@ -220,7 +253,7 @@ impl App {
             0 => self.lib.search(self.filter.trim()),
             1 => self.lib.liked_tracks(),
             4 => match self.selected_playlist {
-                Some(id) => self.lib.playlist_tracks(id),
+                Some(id) => self.load_playlist_tracks(id),
                 None => Ok(Vec::new()),
             },
             _ => return,
@@ -231,6 +264,32 @@ impl App {
                 self.push_tracks();
             }
             Err(e) => self.banner(format!("Library error: {e}")),
+        }
+    }
+
+    fn load_playlist_tracks(&mut self, id: i64) -> player_library::Result<Vec<Track>> {
+        self.missing_playlist_tracks = self.lib.resolve_playlist_import(id)?;
+        self.push_missing_tracks();
+        self.lib.playlist_tracks(id)
+    }
+
+    fn push_missing_tracks(&self) {
+        if let Some(ui) = self.ui() {
+            let rows = self.missing_playlist_tracks.iter().map(|(position, track)| {
+                let video_id = track.video_id.as_deref().unwrap_or_default();
+                let title = if track.title.trim().is_empty() {
+                    format!("YouTube video {video_id}")
+                } else {
+                    track.title.clone()
+                };
+                MissingTrackRow {
+                    position: *position as i32, title: title.into(),
+                    artist: track.artist.as_str().into(), video_id: video_id.into(),
+                    downloading: self.download_pending(video_id),
+                }
+            }).collect::<Vec<_>>();
+            ui.set_can_download_playlist(rows.iter().any(|row| !row.video_id.is_empty() && !row.downloading));
+            ui.set_missing_tracks(ModelRc::new(VecModel::from(rows)));
         }
     }
 
@@ -274,10 +333,11 @@ impl App {
                 title: r.title.clone().into(),
                 channel: r.channel.clone().into(),
                 duration: r.duration_secs.map(|s| format_duration(s * 1000)).unwrap_or_default().into(),
-                saved: self.lib.has_video_id(&r.video_id).unwrap_or(false)
-                    || self.jobs.iter().any(|j| j.video_id == r.video_id && !matches!(j.state, JobState::Failed { .. })),
+                saved: self.lib.has_video_id(&r.video_id).unwrap_or(false),
+                downloading: self.download_pending(&r.video_id),
             })
             .collect();
+        ui.set_can_download_results(rows.iter().any(|row| !row.saved && !row.downloading));
         ui.set_results(ModelRc::new(VecModel::from(rows)));
     }
 
@@ -326,6 +386,7 @@ impl App {
             .or_else(|| self.lib.get_track(id).ok().flatten());
         let Some(track) = track else { return };
 
+        self.online = None;
         self.generation += 1;
         self.audio.send(AudioCmd::Load {
             generation: self.generation,
@@ -336,6 +397,8 @@ impl App {
         self.ended = false;
         self.position_ms = 0;
         if let Some(ui) = self.ui() {
+            ui.set_playing_online(false);
+            ui.set_online_buffering(false);
             ui.set_now_title(track.title.clone().into());
             ui.set_now_artist(track.display_artist().into());
             ui.set_is_playing(true);
@@ -349,7 +412,13 @@ impl App {
     }
 
     fn toggle_play(&mut self) {
-        if self.now.is_none() {
+        if self.ended {
+            if let Some(online) = &self.online {
+                self.request_online(online.track.clone(), 0, true);
+                return;
+            }
+        }
+        if self.now.is_none() && self.online.is_none() {
             if !self.displayed.is_empty() {
                 self.play_index(0);
             }
@@ -371,12 +440,19 @@ impl App {
     }
 
     fn next(&mut self) {
+        if self.online.is_some() {
+            return;
+        }
         if self.queue.next(false).is_some() {
             self.play_current();
         }
     }
 
     fn prev(&mut self) {
+        if self.online.is_some() {
+            self.seek(0);
+            return;
+        }
         // Like most players: restart the track if we are past the first seconds.
         if self.position_ms > 3000 {
             self.seek(0);
@@ -386,10 +462,21 @@ impl App {
     }
 
     fn seek(&mut self, ms: u64) {
-        if self.now.is_none() || self.ended {
+        if self.ended {
+            return;
+        }
+        if self.online.is_some() {
+            self.seek_online(ms);
+            return;
+        }
+        if self.now.is_none() {
             return;
         }
         self.audio.send(AudioCmd::Seek { ms });
+        self.show_position(ms);
+    }
+
+    fn show_position(&mut self, ms: u64) {
         self.position_ms = ms;
         if let Some(ui) = self.ui() {
             ui.set_position_ms(ms as f32);
@@ -418,7 +505,13 @@ impl App {
     }
 
     fn on_track_ended(&mut self) {
-        if self.queue.next(true).is_some() {
+        if let Some(online) = &self.online {
+            if self.queue.repeat() != RepeatMode::Off {
+                self.request_online(online.track.clone(), 0, true);
+            } else {
+                self.finish_online();
+            }
+        } else if self.queue.next(true).is_some() {
             self.play_current();
         } else {
             self.playing = false;
@@ -468,6 +561,52 @@ impl App {
         self.set_view(4);
     }
 
+    fn begin_import(&self) -> bool {
+        let Some(ui) = self.ui() else { return false };
+        if ui.get_importing() {
+            return false;
+        }
+        ui.set_importing(true);
+        self.banner("");
+        true
+    }
+
+    fn import_file(&self, path: PathBuf) {
+        if !self.begin_import() {
+            return;
+        }
+        let db = self.db_path.clone();
+        std::thread::spawn(move || {
+            let result = player_library::playlist_import::read_export(&path)
+                .map_err(|error| error.to_string())
+                .and_then(|playlists| save_import(&db, &playlists));
+            dispatch(Msg::ImportDone(result));
+        });
+    }
+
+    fn import_youtube(&mut self, link: &str) {
+        let link = link.trim();
+        if link.is_empty() || !self.begin_import() {
+            return;
+        }
+        if self.net.send(NetCmd::ReadPlaylist { link: link.into(), db: self.db_path.clone() }).is_err() {
+            self.handle(Msg::ImportDone(Err("Could not start the playlist import. Restart Rust Player and try again".into())));
+        }
+    }
+
+    fn attach_playlist_file(&mut self, position: i64, path: &Path) {
+        if let Some(playlist) = self.selected_playlist.filter(|_| self.view == 4) {
+            match self.lib.attach_playlist_file(playlist, position, path) {
+                Ok(true) => {
+                    self.refresh_tracks();
+                    self.banner("Audio file added to the playlist.");
+                }
+                Ok(false) => self.refresh_tracks(),
+                Err(error) => self.banner(format!("Could not add the audio file. {error}")),
+            }
+        }
+    }
+
     fn add_to_playlist(&mut self, track: i64, playlist: i64) {
         match self.lib.add_to_playlist(playlist, track) {
             Ok(()) => {
@@ -481,6 +620,20 @@ impl App {
                 self.banner(format!("Added to \"{name}\""));
             }
             Err(e) => self.banner(format!("Could not add to playlist: {e}")),
+        }
+    }
+
+    fn choose_playlist(&self, track_id: i32) {
+        match self.lib.playlists_without_track(track_id as i64) {
+            Ok(playlists) => {
+                if let Some(ui) = self.ui() {
+                    let rows: Vec<_> = playlists.into_iter()
+                        .map(|playlist| PlaylistRow { id: playlist.id as i32, name: playlist.name.into() }).collect();
+                    ui.set_menu_playlists(ModelRc::new(VecModel::from(rows)));
+                    ui.set_menu_track(track_id);
+                }
+            }
+            Err(error) => self.banner(format!("Could not load playlists. {error}")),
         }
     }
 
@@ -551,29 +704,87 @@ impl App {
         let _ = self.net.send(NetCmd::Search(query.to_string()));
     }
 
-    fn start_download(&mut self, video_id: &str) {
-        if self.lib.has_video_id(video_id).unwrap_or(false) {
-            self.banner("That song is already in your library.");
+    fn start_download(&mut self, video_id: &str, title_hint: Option<&str>) {
+        let title = title_hint.or_else(|| {
+            self.results.iter().find(|r| r.video_id == video_id).map(|r| r.title.as_str())
+        }).unwrap_or(video_id).to_owned();
+        self.queue_downloads(std::iter::once((video_id.to_owned(), title)));
+    }
+
+    fn download_pending(&self, video_id: &str) -> bool {
+        self.active_downloads.contains_key(video_id) || self.queued_downloads.iter().any(|id| id == video_id)
+    }
+
+    fn download_all(&mut self) {
+        let entries: Vec<_> = match self.view {
+            2 => self.results.iter().map(|r| (r.video_id.clone(), r.title.clone())).collect(),
+            4 => self.missing_playlist_tracks.iter().filter_map(|(_, track)| {
+                let id = track.video_id.as_ref()?;
+                let title = if track.title.is_empty() { format!("YouTube video {id}") } else { track.title.clone() };
+                Some((id.clone(), title))
+            }).collect(),
+            _ => return,
+        };
+        self.queue_downloads(entries);
+    }
+
+    fn queue_downloads(&mut self, entries: impl IntoIterator<Item = (String, String)>) {
+        if let Err(error) = Tools::locate(&app_dir()).and_then(|t| t.require_ffmpeg()) {
+            self.banner(error.to_string());
             return;
         }
-        if self.jobs.iter().any(|j| j.video_id == video_id && !j.state.is_finished()) {
-            self.banner("That song is already downloading.");
-            return;
+        let mut added = 0;
+        for (video_id, title) in entries {
+            if !player_core::is_youtube_video_id(&video_id) || self.download_pending(&video_id) {
+                continue;
+            }
+            match self.lib.has_video_id(&video_id) {
+                Ok(false) => {}
+                _ => continue,
+            }
+            self.jobs.retain(|job| job.video_id != video_id);
+            self.jobs.push(Job { video_id: video_id.clone(), title, state: JobState::Queued });
+            self.queued_downloads.push_back(video_id);
+            added += 1;
         }
-        let title = self
-            .results
-            .iter()
-            .find(|r| r.video_id == video_id)
-            .map(|r| r.title.clone())
-            .unwrap_or_else(|| video_id.to_string());
-        self.jobs.retain(|j| j.video_id != video_id);
-        self.jobs.push(Job { video_id: video_id.to_string(), title, state: JobState::Queued });
-        let _ = self.net.send(NetCmd::Download {
-            video_id: video_id.to_string(),
-            out_dir: self.download_dir.clone(),
+        self.pump_downloads();
+        self.refresh_download_views();
+        self.banner(match added {
+            0 => "All available songs are already saved or queued.".into(),
+            1 => "Queued 1 song. See Downloads for progress.".into(),
+            count => format!("Queued {count} songs. See Downloads for progress."),
         });
+    }
+
+    fn pump_downloads(&mut self) {
+        const MAX_ACTIVE: usize = 2;
+        while self.active_downloads.len() < MAX_ACTIVE {
+            let Some(video_id) = self.queued_downloads.pop_front() else { break };
+            let (tx, cancel) = watch::channel(false);
+            if self.net.send(NetCmd::Download { video_id: video_id.clone(), out_dir: self.download_dir.clone(), cancel }).is_ok() {
+                self.active_downloads.insert(video_id, tx);
+            } else {
+                self.set_job_state(&video_id, JobState::Failed { reason: "Restart Rust Player and try again".into() });
+            }
+        }
+    }
+
+    fn cancel_download(&mut self, video_id: &str) {
+        if let Some(cancel) = self.active_downloads.get(video_id) {
+            let _ = cancel.send(true);
+        } else if let Some(index) = self.queued_downloads.iter().position(|id| id == video_id) {
+            self.queued_downloads.remove(index);
+            self.set_job_state(video_id, JobState::Failed { reason: DownloadError::Cancelled.to_string() });
+            self.refresh_download_views();
+        }
+    }
+
+    fn refresh_download_views(&self) {
         self.push_results();
-        self.banner("Download started. See the Downloads tab for progress.");
+        self.push_jobs();
+        if self.view == 4 {
+            self.push_missing_tracks();
+        }
     }
 
     fn set_job_state(&mut self, video_id: &str, state: JobState) {
@@ -587,10 +798,10 @@ impl App {
     fn handle(&mut self, msg: Msg) {
         match msg {
             Msg::Audio(AudioEvent::Position { generation, ms }) if generation == self.generation => {
-                self.position_ms = ms;
-                if let Some(ui) = self.ui() {
-                    ui.set_position_ms(ms as f32);
-                    ui.set_position_text(format_duration(ms).into());
+                if self.online.is_some() {
+                    self.online_position(ms);
+                } else {
+                    self.show_position(ms);
                 }
             }
             Msg::Audio(AudioEvent::Ended { generation }) if generation == self.generation => {
@@ -603,10 +814,13 @@ impl App {
                     self.ended = true;
                     if let Some(ui) = self.ui() {
                         ui.set_is_playing(false);
+                        ui.set_online_buffering(false);
                     }
                 }
             }
             Msg::Audio(_) => {} // stale event from a track we already replaced
+            Msg::OnlineReady { generation, result } if generation == self.generation => self.online_ready(result),
+            Msg::OnlineReady { .. } => {}
 
             Msg::SearchDone(result) => {
                 if let Some(ui) = self.ui() {
@@ -624,6 +838,26 @@ impl App {
                 }
             }
 
+            Msg::ImportDone(result) => {
+                if let Some(ui) = self.ui() {
+                    ui.set_importing(false);
+                }
+                match result {
+                    Ok(ids) => {
+                        self.push_playlists();
+                        if let Some(&id) = ids.first().filter(|_| self.view == 5) {
+                            self.open_playlist(id);
+                        }
+                        if ids.len() == 1 {
+                            self.banner("Playlist imported. Find it under Playlists.");
+                        } else {
+                            self.banner(format!("Imported {} playlists. Find them under Playlists.", ids.len()));
+                        }
+                    }
+                    Err(error) => self.banner(format!("Import failed. {error}")),
+                }
+            }
+
             Msg::Job { video_id, state } => {
                 self.set_job_state(&video_id, state);
                 if self.view == 3 {
@@ -632,6 +866,7 @@ impl App {
             }
 
             Msg::JobDone { video_id, result } => {
+                self.active_downloads.remove(&video_id);
                 match result {
                     Ok(path) => {
                         self.set_job_state(&video_id, JobState::Indexing);
@@ -647,8 +882,8 @@ impl App {
                     }
                     Err(e) => self.set_job_state(&video_id, JobState::Failed { reason: e.to_string() }),
                 }
-                self.push_jobs();
-                self.push_results();
+                self.pump_downloads();
+                self.refresh_download_views();
                 if matches!(self.view, 0 | 1 | 4) {
                     self.refresh_tracks();
                 }
@@ -687,6 +922,12 @@ fn app_dir() -> PathBuf {
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn save_import(db: &Path, playlists: &[ImportedPlaylist]) -> Result<Vec<i64>, String> {
+    Library::open(db)
+        .and_then(|lib| lib.import_playlists(playlists))
+        .map_err(|error| error.to_string())
 }
 
 fn seed() -> u64 {
@@ -739,12 +980,17 @@ fn run() -> Result<(), slint::PlatformError> {
         selected_playlist: None,
         displayed: Vec::new(),
         now: None,
+        online: None,
+        skip_non_music: true,
         generation: 0,
         playing: false,
         ended: false,
         position_ms: 0,
         results: Vec::new(),
         jobs: Vec::new(),
+        queued_downloads: VecDeque::new(),
+        active_downloads: HashMap::new(),
+        missing_playlist_tracks: Vec::new(),
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
 
@@ -779,6 +1025,7 @@ fn run() -> Result<(), slint::PlatformError> {
     ui.on_add_to_playlist(|track, playlist| {
         with_app(|a| a.add_to_playlist(track as i64, playlist as i64));
     });
+    ui.on_choose_playlist(|track| { with_app(|a| a.choose_playlist(track)); });
     ui.on_remove_from_playlist(|track| {
         with_app(|a| a.remove_from_playlist(track as i64));
     });
@@ -803,14 +1050,61 @@ fn run() -> Result<(), slint::PlatformError> {
     ui.on_search_youtube(|q| {
         with_app(|a| a.search_youtube(q.as_str()));
     });
-    ui.on_download(|id| {
-        with_app(|a| a.start_download(id.as_str()));
-    });
-    ui.on_cancel_job(|id| {
+    ui.on_play_youtube(|id, title, artist| {
         with_app(|a| {
-            let _ = a.net.send(NetCmd::Cancel(id.to_string()));
+            let track = a.results.iter().find(|result| result.video_id == id.as_str()).cloned()
+                .unwrap_or_else(|| SearchResult { video_id: id.to_string(), title: title.to_string(), channel: artist.to_string(), duration_secs: None });
+            a.request_online(track, 0, true);
         });
     });
+    ui.on_skip_non_music_changed(|enabled| { with_app(|a| a.set_skip_non_music(enabled)); });
+    ui.on_download(|id| {
+        with_app(|a| a.start_download(id.as_str(), None));
+    });
+    ui.on_download_imported(|id, title| {
+        with_app(|a| a.start_download(id.as_str(), Some(title.as_str())));
+    });
+    ui.on_find_imported_song(|title, artist| {
+        with_app(|a| {
+            let query = format!("{title} {artist}");
+            a.set_view(2);
+            if let Some(ui) = a.ui() {
+                ui.set_youtube_query(query.trim().into());
+            }
+            a.search_youtube(&query);
+        });
+    });
+    ui.on_import_youtube_playlist(|link| {
+        with_app(|a| a.import_youtube(link.as_str()));
+    });
+    let audio_window = ui.as_weak();
+    ui.on_attach_playlist_file(move |position| {
+        let Some(window) = audio_window.upgrade() else { return };
+        let file = rfd::FileDialog::new()
+            .set_title("Choose an audio file for this song")
+            .set_parent(&window.window().window_handle())
+            .add_filter("Audio files", player_library::AUDIO_EXTENSIONS)
+            .pick_file();
+        if let Some(file) = file {
+            with_app(|a| a.attach_playlist_file(position as i64, &file));
+        }
+    });
+    let import_window = ui.as_weak();
+    ui.on_import_playlist_file(move || {
+        let Some(window) = import_window.upgrade() else { return };
+        let file = rfd::FileDialog::new()
+            .set_title("Choose a playlist export")
+            .set_parent(&window.window().window_handle())
+            .add_filter("Playlist exports", &["json", "csv"])
+            .pick_file();
+        if let Some(file) = file {
+            with_app(|a| a.import_file(file));
+        }
+    });
+    ui.on_cancel_job(|id| {
+        with_app(|a| a.cancel_download(id.as_str()));
+    });
+    ui.on_download_all(|| { with_app(|a| a.download_all()); });
     ui.on_clear_finished(|| {
         with_app(|a| {
             a.jobs.retain(|j| !j.state.is_finished());

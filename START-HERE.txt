@@ -9,6 +9,12 @@ RUST PLAYER FOR WINDOWS
 Your music files stay in their original folders. If you put more songs in
 one of your music folders, use Refresh library to find them.
 
+To bring over a playlist, click Import playlists in the sidebar. Choose a
+Spotify Playlist JSON or a YouTube Music playlist CSV from your extracted
+account data export. With yt-dlp set up, you can also paste a public or
+unlisted YouTube Music playlist link. If a song is missing from your library,
+click Choose audio file to use a copy you already have.
+
 YouTube search and downloads are optional. Get yt-dlp.exe from
 https://github.com/yt-dlp/yt-dlp/releases and get ffmpeg.exe and ffprobe.exe
 from a Windows build linked at https://ffmpeg.org/download.html. Create a
@@ -16,6 +22,9 @@ folder called tools next to rustplayer.exe and put the three files there.
 For the JavaScript runtime required by YouTube, see the Deno instructions at
 https://github.com/yt-dlp/yt-dlp/wiki/EJS.
 YouTube downloads are saved in the RustPlayer subfolder of your Music folder.
+Play online streams audio using yt-dlp and FFmpeg. Clear Skip non-music parts
+to hear the full video. Download all queues the available YouTube tracks
+from the current search or imported playlist.
 
 Rust Player is licensed under the GNU General Public License version 3 only.
 See LICENSE and the source archive on the GitHub release page.

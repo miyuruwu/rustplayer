@@ -55,6 +55,24 @@ pub struct SearchResult {
     pub duration_secs: Option<u64>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ImportedPlaylist {
+    pub name: String,
+    pub tracks: Vec<ImportedTrack>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedTrack {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub video_id: Option<String>,
+}
+
+pub fn is_youtube_video_id(id: &str) -> bool {
+    id.len() == 11 && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
 /// Lifecycle of one download job.
 #[derive(Debug, Clone, PartialEq)]
 pub enum JobState {

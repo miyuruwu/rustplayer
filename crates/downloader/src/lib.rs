@@ -5,8 +5,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
-use player_core::{JobState, SearchResult};
+pub use player_core::is_youtube_video_id as is_valid_video_id;
+use player_core::{ImportedPlaylist, ImportedTrack, JobState, SearchResult};
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -28,6 +30,10 @@ pub enum DownloadError {
     DiskFull,
     #[error("invalid video id")]
     InvalidVideoId,
+    #[error("Paste a YouTube or YouTube Music playlist link that contains a list ID")]
+    InvalidPlaylistLink,
+    #[error("No songs could be read from this playlist. Check that the link is public or unlisted")]
+    EmptyPlaylist,
     #[error("cancelled")]
     Cancelled,
     #[error("could not start yt-dlp: {0}")]
@@ -103,6 +109,11 @@ impl Tools {
             Err(DownloadError::FfmpegMissing)
         }
     }
+
+    pub fn ffmpeg(&self) -> Result<PathBuf> {
+        self.require_ffmpeg()?;
+        self.ffmpeg_dir.as_ref().map(|dir| dir.join(exe_name("ffmpeg"))).ok_or(DownloadError::FfmpegMissing)
+    }
 }
 
 fn base_command(tools: &Tools) -> Command {
@@ -176,14 +187,213 @@ pub async fn search(tools: &Tools, query: &str, limit: u32) -> Result<Vec<Search
     Ok(results)
 }
 
+pub struct YoutubeAudio {
+    pub ffmpeg: PathBuf,
+    pub url: String,
+    pub user_agent: Option<String>,
+    pub duration_ms: u64,
+    pub skip_ranges: Vec<(u64, u64)>,
+}
+
+pub async fn resolve_audio(tools: &Tools, video_id: &str, mark_segments: bool) -> Result<YoutubeAudio> {
+    if !is_valid_video_id(video_id) {
+        return Err(DownloadError::InvalidVideoId);
+    }
+    let ffmpeg = tools.ffmpeg()?;
+    let mut cmd = base_command(tools);
+    cmd.args([
+        "--ignore-config", "--no-playlist", "--skip-download", "--no-warnings",
+        "--socket-timeout", "10", "--extractor-retries", "1", "--dump-single-json",
+        "-f", "bestaudio[protocol=https]/best[protocol=https]",
+    ]);
+    if mark_segments {
+        cmd.args(["--sponsorblock-mark", "music_offtopic,sponsor"]);
+    }
+    cmd.args(["--", &format!("https://www.youtube.com/watch?v={video_id}")]);
+    let output = tokio::time::timeout(Duration::from_secs(45), cmd.output())
+        .await.map_err(|_| DownloadError::Other("Connecting to YouTube timed out".into()))?
+        .map_err(|err| spawn_error(&err))?;
+    if !output.status.success() {
+        return Err(classify_error(&String::from_utf8_lossy(&output.stderr)));
+    }
+    parse_stream(&output.stdout, ffmpeg)
+}
+
+fn parse_stream(contents: &[u8], ffmpeg: PathBuf) -> Result<YoutubeAudio> {
+    #[derive(Deserialize)]
+    struct Stream {
+        url: String,
+        duration: Option<f64>,
+        http_headers: Option<Headers>,
+        #[serde(default)]
+        sponsorblock_chapters: Vec<Chapter>,
+    }
+    #[derive(Deserialize)]
+    struct Headers {
+        #[serde(rename = "User-Agent")]
+        user_agent: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Chapter {
+        start_time: f64,
+        end_time: f64,
+        category: String,
+    }
+
+    let stream: Stream = serde_json::from_slice(contents).map_err(|_| DownloadError::VideoUnavailable)?;
+    let url = url::Url::parse(&stream.url).map_err(|_| DownloadError::VideoUnavailable)?;
+    if url.scheme() != "https" || !url.host_str().is_some_and(|host| host.ends_with(".googlevideo.com")) {
+        return Err(DownloadError::VideoUnavailable);
+    }
+    let duration_ms = (stream.duration.unwrap_or_default() * 1000.0) as u64;
+    let mut chapters: Vec<_> = stream.sponsorblock_chapters.into_iter().filter_map(|chapter| {
+        if !matches!(chapter.category.as_str(), "music_offtopic" | "sponsor") {
+            return None;
+        }
+        let start = (chapter.start_time * 1000.0) as u64;
+        let mut end = (chapter.end_time * 1000.0) as u64;
+        if duration_ms > 0 {
+            end = end.min(duration_ms);
+        }
+        (end > start).then_some((start, end))
+    }).collect();
+    chapters.sort_unstable();
+    let mut skip_ranges: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in chapters {
+        if let Some(last) = skip_ranges.last_mut().filter(|last| start <= last.1) {
+            last.1 = last.1.max(end);
+        } else {
+            skip_ranges.push((start, end));
+        }
+    }
+    Ok(YoutubeAudio {
+        ffmpeg, url: stream.url, duration_ms, skip_ranges,
+        user_agent: stream.http_headers.and_then(|headers| headers.user_agent)
+            .filter(|agent| !agent.chars().any(char::is_control)),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Download
 // ---------------------------------------------------------------------------
 
-/// YouTube ids are 11 chars of [A-Za-z0-9_-]. Validating also stops anything
-/// that looks like a command-line option from reaching yt-dlp.
-pub fn is_valid_video_id(id: &str) -> bool {
-    id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+fn youtube_playlist_url(link: &str) -> Result<String> {
+    let url = url::Url::parse(link.trim()).map_err(|_| DownloadError::InvalidPlaylistLink)?;
+    if url.scheme() != "https"
+        || !matches!(url.host_str(), Some("music.youtube.com" | "www.youtube.com" | "youtube.com" | "m.youtube.com" | "youtu.be"))
+    {
+        return Err(DownloadError::InvalidPlaylistLink);
+    }
+    let id = url.query_pairs().find(|(key, _)| key == "list").map(|(_, value)| value);
+    let id = id.filter(|id| {
+        (2..=128).contains(&id.len())
+            && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    }).ok_or(DownloadError::InvalidPlaylistLink)?;
+    Ok(format!("https://www.youtube.com/playlist?list={id}"))
+}
+
+pub async fn read_youtube_playlist(tools: &Tools, link: &str) -> Result<ImportedPlaylist> {
+    let url = youtube_playlist_url(link)?;
+    let mut cmd = base_command(tools);
+    cmd.args([
+        "--ignore-config", "--yes-playlist", "--flat-playlist", "--dump-single-json",
+        "--skip-download", "--no-warnings", "--",
+    ]).arg(url);
+    let output = tokio::time::timeout(Duration::from_secs(90), cmd.output())
+        .await
+        .map_err(|_| DownloadError::Other("Reading the playlist timed out. Try the link again".into()))?
+        .map_err(|e| spawn_error(&e))?;
+    if !output.status.success() {
+        let error = classify_error(&String::from_utf8_lossy(&output.stderr));
+        return Err(match error {
+            DownloadError::VideoUnavailable => DownloadError::EmptyPlaylist,
+            other => other,
+        });
+    }
+    parse_youtube_playlist(&output.stdout)
+}
+
+fn parse_youtube_playlist(contents: &[u8]) -> Result<ImportedPlaylist> {
+    #[derive(Deserialize)]
+    struct RawPlaylist {
+        title: Option<String>,
+        entries: Vec<Option<RawEntry>>,
+    }
+    #[derive(Deserialize)]
+    struct RawEntry {
+        id: Option<String>,
+        title: Option<String>,
+        track: Option<String>,
+        artist: Option<String>,
+        channel: Option<String>,
+        uploader: Option<String>,
+        album: Option<String>,
+    }
+
+    let raw: RawPlaylist = serde_json::from_slice(contents).map_err(|_| DownloadError::EmptyPlaylist)?;
+    let tracks: Vec<_> = raw.entries.into_iter().flatten().filter_map(|entry| {
+        let video_id = entry.id.filter(|id| is_valid_video_id(id))?;
+        let title = entry.track.or(entry.title).unwrap_or_default();
+        let artist = entry.artist.or(entry.channel).or(entry.uploader).unwrap_or_default();
+        Some(ImportedTrack {
+            title,
+            artist: artist.strip_suffix(" - Topic").unwrap_or(&artist).to_owned(),
+            album: entry.album.unwrap_or_default(),
+            video_id: Some(video_id),
+        })
+    }).collect();
+    if tracks.is_empty() {
+        return Err(DownloadError::EmptyPlaylist);
+    }
+    let name = raw.title.unwrap_or_else(|| "YouTube playlist".into());
+    Ok(ImportedPlaylist { name, tracks })
+}
+
+#[cfg(test)]
+mod playlist_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_youtube_music_share_links_and_rejects_other_hosts() {
+        assert_eq!(
+            youtube_playlist_url("https://music.youtube.com/playlist?list=PL_example&si=ignored").unwrap(),
+            "https://www.youtube.com/playlist?list=PL_example",
+        );
+        assert_eq!(
+            youtube_playlist_url("https://www.youtube.com.example/playlist?list=PL_example"),
+            Err(DownloadError::InvalidPlaylistLink),
+        );
+        assert!(youtube_playlist_url("https://music.youtube.com/playlist?list=%2Fnot-an-id").is_err());
+    }
+
+    #[test]
+    fn keeps_metadata_in_playlist_order() {
+        let playlist = parse_youtube_playlist(br#"{"title":"Road trip","entries":[
+            {"id":"abc_def-123","title":"Track 1","channel":"Artist - Topic"},
+            null,
+            {"id":"invalid"},
+            {"id":"dQw4w9WgXcQ","title":"Video title","track":"Track 2","artist":"Artist"}
+        ]}"#).unwrap();
+        assert_eq!(playlist.name, "Road trip");
+        assert_eq!(playlist.tracks.len(), 2);
+        assert_eq!(playlist.tracks[0].artist, "Artist");
+        assert_eq!(playlist.tracks[1].title, "Track 2");
+    }
+
+    #[test]
+    fn stream_metadata_merges_only_marked_sponsor_and_non_music_segments() {
+        let json = br#"{"url":"https://example.googlevideo.com/videoplayback","duration":12.5,
+            "http_headers":{"User-Agent":"test"},"sponsorblock_chapters":[
+                {"start_time":8,"end_time":15,"category":"sponsor"},
+                {"start_time":6,"end_time":9,"category":"music_offtopic"},
+                {"start_time":1,"end_time":5,"category":"intro"}
+            ]}"#;
+        let stream = parse_stream(json, "ffmpeg".into()).unwrap();
+        assert_eq!(stream.duration_ms, 12_500);
+        assert_eq!(stream.skip_ranges, [(6000, 12_500)]);
+        assert_eq!(stream.user_agent.as_deref(), Some("test"));
+        assert!(parse_stream(br#"{"url":"https://evil-googlevideo.com/"}"#, "ffmpeg".into()).is_err());
+    }
 }
 
 pub fn build_download_args(
@@ -361,7 +571,7 @@ pub async fn download(
     loop {
         tokio::select! {
             changed = cancel.changed() => {
-                if changed.is_ok() && *cancel.borrow() {
+                if changed.is_err() || *cancel.borrow() {
                     let _ = child.kill().await;
                     return Err(DownloadError::Cancelled);
                 }
