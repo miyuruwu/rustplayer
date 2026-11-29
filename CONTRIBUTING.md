@@ -11,3 +11,7 @@ The downloader integration tests run on Unix and use a fake `yt-dlp` executable.
 For bug reports, include your operating system, the Rust Player version or commit, and the steps to reproduce the issue. For YouTube-related bugs, also include the `yt-dlp` version. Remove personal file paths and account details from logs before posting them.
 
 In a pull request, describe the behavior you changed and how you tested it. Contributions are licensed under the project's [GPL-3.0-only license](LICENSE).
+
+## Windows releases
+
+Run `./scripts/package-windows.ps1` from PowerShell on a 64-bit Windows development machine to build `target/dist/RustPlayer-Windows-x64.zip`. A version tag such as `v0.1.0` pushed to GitHub runs the Windows tests and publishes that ZIP as a release asset alongside the source archives for the tag.

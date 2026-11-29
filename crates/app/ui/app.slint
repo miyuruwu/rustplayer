@@ -1,4 +1,4 @@
-import { LineEdit, ListView } from "std-widgets.slint";
+import { Button, LineEdit, ListView } from "std-widgets.slint";
 
 export struct TrackRow {
     id: int,
@@ -133,6 +133,10 @@ component TrackItem inherits Rectangle {
         padding-left: 14px;
         padding-right: 10px;
         spacing: 10px;
+        Button {
+            text: "Play";
+            clicked => { root.play(); }
+        }
         VerticalLayout {
             alignment: center;
             horizontal-stretch: 1;
@@ -192,7 +196,9 @@ export component AppWindow inherits Window {
     in property <string> list-title;
     in property <string> banner;
     in property <bool> searching;
+    in property <bool> scanning;
     in property <bool> has-finished-jobs;
+    in-out property <string> library-filter;
 
     in property <[TrackRow]> tracks;
     in property <[SearchRow]> results;
@@ -232,6 +238,7 @@ export component AppWindow inherits Window {
     callback cancel-job(string);
     callback clear-finished();
     callback rescan();
+    callback add-music-folder();
     callback update-ytdlp();
 
     VerticalLayout {
@@ -320,8 +327,15 @@ export component AppWindow inherits Window {
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                     }
-                    if root.view == 0: Pill {
-                        text: "Rescan folder";
+                    if root.view == 0: Button {
+                        text: "Add music folder…";
+                        primary: true;
+                        enabled: !root.scanning;
+                        clicked => { root.add-music-folder(); }
+                    }
+                    if root.view == 0: Button {
+                        text: "Refresh library";
+                        enabled: !root.scanning;
                         clicked => { root.rescan(); }
                     }
                     if root.view == 3 && root.has-finished-jobs: Pill {
@@ -358,14 +372,20 @@ export component AppWindow inherits Window {
                 if root.view == 0 || root.view == 1 || root.view == 4: VerticalLayout {
                     spacing: 10px;
                     if root.view == 0: LineEdit {
+                        text <=> root.library-filter;
                         placeholder-text: "Filter by title, artist or album";
                         edited(t) => { root.filter-changed(t); }
                     }
-                    if root.tracks.length == 0: Text {
-                        text: root.view == 0 ? "No songs yet. Search YouTube to download some, or put audio files in your music folder and press Rescan."
+                    if root.view == 0 && root.scanning: Text {
+                        text: "Looking for music in your folders…";
+                        color: #c7cdd7;
+                    }
+                    if root.tracks.length == 0 && !(root.view == 0 && root.scanning): Text {
+                        text: root.view == 0 ? (root.library-filter != "" ? "No songs match your filter."
+                              : "Choose Add music folder to find songs on this computer. Your files stay where they are.")
                             : root.view == 1 ? "Songs you like will show up here."
                             : "This playlist is empty. Use \"+ Playlist\" on a song to add it.";
-                        color: #8b93a1;
+                        color: #c7cdd7;
                         wrap: word-wrap;
                     }
                     ListView {

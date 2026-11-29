@@ -1,0 +1,21 @@
+RUST PLAYER FOR WINDOWS
+
+1. In File Explorer, right-click the downloaded ZIP and choose Extract All.
+2. Open the extracted folder and double-click rustplayer.exe.
+3. Rust Player checks your Music folder. To add songs from a different
+   location, click Add music folder and choose the folder in the picker.
+4. Click a song to play it. Click Like to save it in Liked songs.
+
+Your music files stay in their original folders. If you put more songs in
+one of your music folders, use Refresh library to find them.
+
+YouTube search and downloads are optional. Get yt-dlp.exe from
+https://github.com/yt-dlp/yt-dlp/releases and get ffmpeg.exe and ffprobe.exe
+from a Windows build linked at https://ffmpeg.org/download.html. Create a
+folder called tools next to rustplayer.exe and put the three files there.
+For the JavaScript runtime required by YouTube, see the Deno instructions at
+https://github.com/yt-dlp/yt-dlp/wiki/EJS.
+YouTube downloads are saved in the RustPlayer subfolder of your Music folder.
+
+Rust Player is licensed under the GNU General Public License version 3 only.
+See LICENSE and the source archive on the GitHub release page.

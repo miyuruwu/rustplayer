@@ -28,7 +28,7 @@ enum Msg {
     SearchDone(Result<Vec<SearchResult>, String>),
     Job { video_id: String, state: JobState },
     JobDone { video_id: String, result: Result<PathBuf, DownloadError> },
-    ScanDone { result: Result<usize, String>, announce: bool },
+    ScanDone { result: Result<(usize, usize), String>, announce: bool },
     Banner(String),
 }
 
@@ -493,23 +493,48 @@ impl App {
         }
     }
 
-    fn rescan(&mut self, announce: bool) {
+    fn scan_music(&self, added_folder: Option<PathBuf>, announce: bool) {
+        let Some(ui) = self.ui() else { return };
+        if ui.get_scanning() {
+            return;
+        }
+        ui.set_scanning(true);
+        if announce {
+            self.banner("");
+        }
+
         let db = self.db_path.clone();
-        let dir = self.music_dir.clone();
+        let music_dir = self.music_dir.clone();
         std::thread::spawn(move || {
             // Separate connection: scanning must not block the UI thread.
-            let result = Library::open(&db)
-                .and_then(|lib| {
-                    let n = lib.scan_dir(&dir)?;
+            let result = (|| -> player_library::Result<(usize, usize)> {
+                let lib = Library::open(&db)?;
+                if let Some(folder) = added_folder {
+                    std::fs::read_dir(&folder)?;
+                    let count = lib.scan_dir(&folder)?;
+                    lib.add_music_folder(&folder)?;
+                    return Ok((count, 0));
+                }
+
+                let folders = lib.music_folders()?;
+                let mut count = lib.scan_dir(&music_dir)?;
+                let mut unavailable = 0;
+                for folder in folders.into_iter().filter(|folder| folder != &music_dir) {
+                    if std::fs::read_dir(&folder).is_ok() {
+                        count += lib.scan_dir(&folder)?;
+                    } else {
+                        unavailable += 1;
+                    }
+                }
+                // Keep tracks and playlist entries when an added drive is disconnected.
+                if unavailable == 0 {
                     lib.prune_missing()?;
-                    Ok(n)
-                })
-                .map_err(|e| e.to_string());
+                }
+                Ok((count, unavailable))
+            })()
+            .map_err(|e| e.to_string());
             dispatch(Msg::ScanDone { result, announce });
         });
-        if announce {
-            self.banner("Scanning your music folder...");
-        }
     }
 
     // ---- YouTube ---------------------------------------------------------
@@ -630,13 +655,18 @@ impl App {
             }
 
             Msg::ScanDone { result, announce } => {
+                if let Some(ui) = self.ui() {
+                    ui.set_scanning(false);
+                }
                 match result {
-                    Ok(n) => {
-                        if announce {
-                            self.banner(format!("Scan complete: {n} files indexed."));
-                        }
+                    Ok((_, unavailable)) if unavailable > 0 => {
+                        self.banner("Some music folders are unavailable. Reconnect them and refresh the library.");
                     }
-                    Err(e) => self.banner(format!("Scan failed: {e}")),
+                    Ok((0, _)) if announce => self.banner("No supported audio files were found."),
+                    Ok((1, _)) if announce => self.banner("1 audio file scanned."),
+                    Ok((count, _)) if announce => self.banner(format!("{count} audio files scanned.")),
+                    Ok(_) => {}
+                    Err(e) => self.banner(format!("Could not scan your music: {e}")),
                 }
                 if matches!(self.view, 0 | 1 | 4) {
                     self.refresh_tracks();
@@ -666,7 +696,20 @@ fn seed() -> u64 {
         .unwrap_or(1)
 }
 
-fn main() -> Result<(), slint::PlatformError> {
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("Rust Player could not start: {error}");
+        #[cfg(windows)]
+        rfd::MessageDialog::new()
+            .set_title("Rust Player could not start")
+            .set_description(error.to_string())
+            .set_level(rfd::MessageLevel::Error)
+            .show();
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), slint::PlatformError> {
     let music_dir = directories::UserDirs::new()
         .and_then(|u| u.audio_dir().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("Music"));
@@ -775,7 +818,18 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     });
     ui.on_rescan(|| {
-        with_app(|a| a.rescan(true));
+        with_app(|a| a.scan_music(None, true));
+    });
+    let window = ui.as_weak();
+    ui.on_add_music_folder(move || {
+        let Some(window) = window.upgrade() else { return };
+        let folder = rfd::FileDialog::new()
+            .set_title("Choose a music folder")
+            .set_parent(&window.window().window_handle())
+            .pick_folder();
+        if let Some(folder) = folder {
+            with_app(|a| a.scan_music(Some(folder), true));
+        }
     });
     ui.on_update_ytdlp(|| {
         with_app(|a| {
@@ -788,7 +842,7 @@ fn main() -> Result<(), slint::PlatformError> {
     with_app(|a| {
         a.push_playlists();
         a.set_view(0);
-        a.rescan(false);
+        a.scan_music(None, false);
     });
 
     ui.run()

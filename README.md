@@ -2,26 +2,36 @@
 
 Rust Player is a lightweight desktop music player built in Rust with Slint. It scans your music folder, organizes tracks into playlists and favorites, and supports shuffle and repeat. You can also search YouTube and download audio with `yt-dlp` and FFmpeg.
 
+## Get Rust Player for Windows
+
+1. Open [Releases](../../releases/latest) and download **RustPlayer-Windows-x64.zip** under **Assets**.
+2. In File Explorer, right-click the ZIP and choose **Extract All**.
+3. Open the extracted folder and double-click **rustplayer.exe**.
+
+Rust Player checks your Music folder automatically. If your songs are elsewhere, click **Add music folder…** in the Library and choose the folder that contains them. Click a song to play it. When you add more files to one of those folders, click **Refresh library**. The app remembers the folders you add and leaves your music files where they are.
+
+### Optional YouTube features
+
+Install [yt-dlp](https://github.com/yt-dlp/yt-dlp/releases) for search. For audio downloads, also install [FFmpeg and FFprobe](https://ffmpeg.org/download.html). On Windows, create a folder called `tools` beside `rustplayer.exe` and put `yt-dlp.exe`, `ffmpeg.exe`, and `ffprobe.exe` inside it. If you installed the tools with a package manager that puts them on your `PATH`, Rust Player picks them up automatically.
+
+YouTube downloads also need a JavaScript runtime for `yt-dlp`. Its setup guide recommends Deno, which `yt-dlp` finds on your `PATH`. [yt-dlp setup guide](https://github.com/yt-dlp/yt-dlp/wiki/EJS)
+
+Use the download feature for content you have permission to download. If YouTube changes break integration, update `yt-dlp` using the app's **Update yt-dlp** button or the package manager you installed it with.
+
 ## Build and run
 
 Install the stable Rust toolchain with [rustup](https://rustup.rs/).
 
 - **Windows** — Use the MSVC Rust toolchain and install the Desktop development with C++ workload from the Visual Studio Build Tools.
-- **Ubuntu and Debian** — Install the build tools and ALSA development headers with `sudo apt install build-essential pkg-config libasound2-dev`.
+- **Ubuntu and Debian** — Install the build tools and desktop development headers with `sudo apt install build-essential pkg-config libasound2-dev libwayland-dev`. The music folder picker uses your desktop's file chooser via XDG Desktop Portal or Zenity.
 
-From the repository root, run:
+Run this command from the repository root.
 
 ```sh
 cargo run --locked --release -p player-app
 ```
 
-The executable is `target/release/rustplayer.exe` on Windows and `target/release/rustplayer` on Linux. On first launch, Rust Player scans your music folder in the background. It saves downloads in its `RustPlayer` subfolder and adds them to the library automatically. On Windows, the library database is stored at `%APPDATA%\RustPlayer\data\library.db`.
-
-### Optional YouTube features
-
-Install [yt-dlp](https://github.com/yt-dlp/yt-dlp/releases) for search. For audio downloads, also install [FFmpeg and FFprobe](https://ffmpeg.org/download.html). Put the executables on your `PATH` or in a `tools` folder beside the Rust Player executable. For a local release build that folder is `target/release/tools/`.
-
-Use the download feature for content you have permission to download. If YouTube changes break integration, update `yt-dlp` using the app's **Update yt-dlp** button or the package manager you installed it with.
+The executable is `target/release/rustplayer.exe` on Windows and `target/release/rustplayer` on Linux. Rust Player saves downloads in the `RustPlayer` subfolder of your Music folder and adds them to the library automatically. On Windows, the library database is stored at `%APPDATA%\RustPlayer\data\library.db`.
 
 ## Playback and library
 

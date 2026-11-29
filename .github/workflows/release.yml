@@ -1,0 +1,33 @@
+name: Windows release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Update stable Rust
+        run: rustup update stable
+      - name: Test the workspace
+        run: cargo +stable test --workspace --locked
+      - name: Build the Windows ZIP
+        run: ./scripts/package-windows.ps1
+      - name: Publish the ZIP on GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: >-
+          gh release create "$env:RELEASE_TAG" target/dist/RustPlayer-Windows-x64.zip
+          --verify-tag --generate-notes
+          --notes "For 64-bit Windows, download RustPlayer-Windows-x64.zip, extract it, and open rustplayer.exe. The source archive for this version is available under Assets."

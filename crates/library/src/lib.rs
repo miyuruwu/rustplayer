@@ -53,6 +53,9 @@ CREATE TABLE IF NOT EXISTS tracks (
     added_at    INTEGER NOT NULL DEFAULT (strftime('%s','now'))
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_title ON tracks(title COLLATE NOCASE);
+CREATE TABLE IF NOT EXISTS music_folders (
+    path TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS playlists (
     id   INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE
@@ -241,6 +244,20 @@ impl Library {
 
     // ---- scanning --------------------------------------------------------
 
+    pub fn add_music_folder(&self, path: &Path) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO music_folders (path) VALUES (?1)",
+            [path.to_string_lossy().as_ref()],
+        )?;
+        Ok(())
+    }
+
+    pub fn music_folders(&self) -> Result<Vec<PathBuf>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM music_folders ORDER BY path")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     /// Recursively index audio files under `dir`. Returns how many were added/updated.
     /// Files that fail to parse are still indexed by file name.
     pub fn scan_dir(&self, dir: &Path) -> Result<usize> {
@@ -285,10 +302,12 @@ fn collect_audio_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()
         return Ok(());
     }
     for entry in std::fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        if kind.is_dir() {
             collect_audio_files(&path, out)?;
-        } else if is_audio(&path) {
+        } else if is_audio(&path) && path.is_file() {
             out.push(path);
         }
     }
@@ -412,6 +431,24 @@ mod tests {
         let lib = Library::open_in_memory().unwrap();
         assert_eq!(lib.scan_dir(&dir).unwrap(), 1);
         assert_eq!(lib.all_tracks().unwrap()[0].title, "My Song");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn music_folders_are_remembered_without_duplicates() {
+        let dir = std::env::temp_dir().join(format!("pl_folders_{}", std::process::id()));
+        let db = dir.join("library.db");
+        let folder = dir.join("Música");
+        {
+            let lib = Library::open(&db).unwrap();
+            assert!(lib.music_folders().unwrap().is_empty());
+            lib.add_music_folder(&folder).unwrap();
+            lib.add_music_folder(&folder).unwrap();
+        }
+        {
+            let lib = Library::open(&db).unwrap();
+            assert_eq!(lib.music_folders().unwrap(), [folder]);
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }
