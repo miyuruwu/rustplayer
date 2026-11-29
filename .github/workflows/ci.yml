@@ -20,7 +20,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --yes libasound2-dev libwayland-dev pkg-config
+          sudo apt-get install --yes libasound2-dev libfontconfig-dev libwayland-dev pkg-config
       - name: Update stable Rust
         run: rustup update stable
       - name: Test the workspace
