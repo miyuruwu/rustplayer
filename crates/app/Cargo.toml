@@ -19,7 +19,7 @@ player-downloader = { path = "../downloader" }
 slint = { version = "1.19", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "raw-window-handle-06"] }
 tokio.workspace = true
 tracing.workspace = true
-# Only the plain-text file logger: no regex / env-filter machinery.
+# Plain-text logging with a simple level filter.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
 directories = "6"
 rfd = "0.18"

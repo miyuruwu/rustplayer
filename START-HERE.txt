@@ -5,6 +5,8 @@ RUST PLAYER FOR WINDOWS
 3. Rust Player checks your Music folder. To add songs from a different
    location, click Add music folder and choose the folder in the picker.
 4. Click a song to play it. Right-click it to like it or add it to a playlist.
+5. Use Sort by to order songs by name or date added to your library. Choose
+   Playlist order to restore the original sequence.
 
 Your music files stay in their original folders. If you put more songs in
 one of your music folders, use Refresh library to find them.

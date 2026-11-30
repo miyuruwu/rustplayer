@@ -69,6 +69,7 @@ impl App {
         self.generation += 1;
         info!(
             video_id = %track.video_id,
+            ?track_id,
             position,
             playing,
             generation = self.generation,

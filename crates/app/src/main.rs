@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use player_audio::{AudioCmd, AudioEngine, AudioEvent};
 use player_core::queue::Queue;
@@ -90,13 +90,17 @@ fn spawn_net_thread(app_dir: PathBuf) -> mpsc::UnboundedSender<NetCmd> {
                     match cmd {
                         NetCmd::Search(query) => {
                             tokio::spawn(async move {
+                                let started = Instant::now();
                                 let result = match tools {
-                                    Ok(t) => player_downloader::search(&t, &query, 12)
-                                        .await
-                                        .map_err(|e| e.to_string()),
-                                    Err(e) => Err(e.to_string()),
+                                    Ok(t) => player_downloader::search(&t, &query, 12).await,
+                                    Err(error) => Err(error),
                                 };
-                                dispatch(Msg::SearchDone(result));
+                                let elapsed_ms = started.elapsed().as_millis() as u64;
+                                match &result {
+                                    Ok(results) => info!(results = results.len(), elapsed_ms, "YouTube search completed"),
+                                    Err(error) => warn!(kind = logging::download_error_kind(error), elapsed_ms, "YouTube search failed"),
+                                }
+                                dispatch(Msg::SearchDone(result.map_err(|error| error.to_string())));
                             });
                         }
                         NetCmd::ResolveOnline { generation, video_id, mark_segments, mut cancel } => {
@@ -113,22 +117,36 @@ fn spawn_net_thread(app_dir: PathBuf) -> mpsc::UnboundedSender<NetCmd> {
                         }
                         NetCmd::ReadPlaylist { link, db } => {
                             tokio::spawn(async move {
+                                let started = Instant::now();
                                 let playlist = match tools {
                                     Ok(tools) => player_downloader::read_youtube_playlist(&tools, &link).await,
                                     Err(error) => Err(error),
                                 };
                                 match playlist {
                                     Ok(playlist) => {
+                                        info!(
+                                            songs = playlist.tracks.len(),
+                                            elapsed_ms = started.elapsed().as_millis() as u64,
+                                            "YouTube playlist read"
+                                        );
                                         tokio::task::spawn_blocking(move || {
                                             dispatch(Msg::ImportDone(save_import(&db, &[playlist])));
                                         });
                                     }
-                                    Err(error) => dispatch(Msg::ImportDone(Err(error.to_string()))),
+                                    Err(error) => {
+                                        warn!(
+                                            kind = logging::download_error_kind(&error),
+                                            elapsed_ms = started.elapsed().as_millis() as u64,
+                                            "Could not read YouTube playlist"
+                                        );
+                                        dispatch(Msg::ImportDone(Err(error.to_string())));
+                                    }
                                 }
                             });
                         }
                         NetCmd::Download { video_id, out_dir, cancel } => {
                             tokio::spawn(async move {
+                                let started = Instant::now();
                                 let result = match tools {
                                     Ok(t) => {
                                         let id = video_id.clone();
@@ -144,17 +162,37 @@ fn spawn_net_thread(app_dir: PathBuf) -> mpsc::UnboundedSender<NetCmd> {
                                     }
                                     Err(e) => Err(e),
                                 };
+                                let elapsed_ms = started.elapsed().as_millis() as u64;
+                                match &result {
+                                    Ok(_) => info!(%video_id, elapsed_ms, "Download file finished"),
+                                    Err(DownloadError::Cancelled) => info!(%video_id, elapsed_ms, "Download canceled"),
+                                    Err(error) => warn!(
+                                        %video_id, elapsed_ms,
+                                        kind = logging::download_error_kind(error),
+                                        "Download failed"
+                                    ),
+                                }
                                 dispatch(Msg::JobDone { video_id, result });
                             });
                         }
                         NetCmd::UpdateYtdlp => {
                             tokio::spawn(async move {
+                                let started = Instant::now();
                                 let text = match tools {
                                     Ok(t) => match player_downloader::update_ytdlp(&t).await {
-                                        Ok(out) => out.lines().last().unwrap_or("yt-dlp is up to date").to_string(),
-                                        Err(e) => format!("yt-dlp update failed: {e}"),
+                                        Ok(out) => {
+                                            info!(elapsed_ms = started.elapsed().as_millis() as u64, "yt-dlp update completed");
+                                            out.lines().last().unwrap_or("yt-dlp is up to date").to_string()
+                                        }
+                                        Err(error) => {
+                                            warn!(kind = logging::download_error_kind(&error), "yt-dlp update failed");
+                                            format!("yt-dlp update failed: {error}")
+                                        }
                                     },
-                                    Err(e) => e.to_string(),
+                                    Err(error) => {
+                                        warn!(kind = logging::download_error_kind(&error), "Could not start yt-dlp update");
+                                        error.to_string()
+                                    }
                                 };
                                 dispatch(Msg::Banner(text));
                             });
@@ -177,14 +215,14 @@ struct Job {
     state: JobState,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SongList {
     Library,
     Liked,
     Playlist(i64),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum SongSort {
     Name = 0,
     DateAdded = 1,
@@ -238,6 +276,7 @@ impl App {
 
     fn set_view(&mut self, view: i32) {
         self.view = view;
+        debug!(view, list = ?self.song_list(), "View changed");
         let title = match view {
             0 => "Library".to_string(),
             1 => "Liked songs".to_string(),
@@ -294,11 +333,13 @@ impl App {
             2 => SongSort::Original,
             _ => return,
         };
+        debug!(?list, ?sort, "Song sort changed");
         self.song_sorts.insert(list, sort);
         self.refresh_tracks();
     }
 
     fn refresh_tracks(&mut self) {
+        let started = Instant::now();
         let loaded = match self.view {
             0 if self.filter.trim().is_empty() => self.lib.all_tracks().map(Self::library_entries),
             0 => self.lib.search(self.filter.trim()).map(Self::library_entries),
@@ -320,8 +361,18 @@ impl App {
                 }
                 self.displayed = tracks;
                 self.push_tracks();
+                debug!(
+                    list = ?self.song_list(),
+                    songs = self.displayed.len(),
+                    filtered = self.view == 0 && !self.filter.trim().is_empty(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Song list refreshed"
+                );
             }
-            Err(e) => self.banner(format!("Library error: {e}")),
+            Err(error) => {
+                warn!(list = ?self.song_list(), %error, "Could not refresh song list");
+                self.banner(format!("Library error: {error}"));
+            }
         }
     }
 
@@ -455,6 +506,7 @@ impl App {
         let Some(track) = self.displayed.get(idx).and_then(PlaylistEntry::track) else { return };
         let ids: Vec<_> = self.displayed.iter().filter_map(PlaylistEntry::track).map(|t| t.id).collect();
         let start = ids.iter().position(|id| *id == track.id).expect("selected track is in the queue");
+        debug!(track_id = track.id, songs = ids.len(), start, list = ?self.song_list(), "Playback queue selected");
         self.queue.set(ids, start);
         self.play_current();
     }
@@ -467,6 +519,7 @@ impl App {
     fn play_current(&mut self) {
         let Some(id) = self.queue.current() else { return };
         let Ok(Some(track)) = self.lib.get_track(id) else {
+            warn!(track_id = id, "Queued song could not be loaded");
             self.banner("This song is no longer in the library.");
             return;
         };
@@ -485,6 +538,7 @@ impl App {
 
         self.online = None;
         self.generation += 1;
+        debug!(track_id = id, generation = self.generation, "Playing local copy from queue");
         self.audio.send(AudioCmd::Load {
             generation: self.generation,
             path,
@@ -537,7 +591,8 @@ impl App {
     }
 
     fn next(&mut self) {
-        if self.queue.next(false).is_some() {
+        if let Some(track_id) = self.queue.next(false) {
+            debug!(track_id, "Skipped to next song");
             self.play_current();
         }
     }
@@ -550,7 +605,8 @@ impl App {
         // Like most players: restart the track if we are past the first seconds.
         if self.position_ms > 3000 {
             self.seek(0);
-        } else if self.queue.prev().is_some() {
+        } else if let Some(track_id) = self.queue.prev() {
+            debug!(track_id, "Returned to previous song");
             self.play_current();
         }
     }
@@ -581,6 +637,7 @@ impl App {
     fn toggle_shuffle(&mut self) {
         let on = !self.queue.shuffle();
         self.queue.set_shuffle(on);
+        debug!(enabled = on, "Shuffle changed");
         if let Some(ui) = self.ui() {
             ui.set_shuffle(on);
         }
@@ -589,6 +646,7 @@ impl App {
     fn cycle_repeat(&mut self) {
         let mode = self.queue.repeat().cycle();
         self.queue.set_repeat(mode);
+        debug!(?mode, "Repeat mode changed");
         if let Some(ui) = self.ui() {
             ui.set_repeat_mode(match mode {
                 RepeatMode::Off => 0,
@@ -601,7 +659,8 @@ impl App {
     fn on_track_ended(&mut self) {
         if let Some(online) = self.online.as_ref().filter(|online| online.track_id.is_none() && self.queue.repeat() != RepeatMode::Off) {
             self.request_online(online.track.clone(), None, 0, true);
-        } else if self.queue.next(true).is_some() {
+        } else if let Some(track_id) = self.queue.next(true) {
+            debug!(track_id, "Advanced playback queue automatically");
             self.play_current();
         } else if self.online.is_some() {
             self.finish_online();
@@ -620,11 +679,16 @@ impl App {
     // ---- library actions -------------------------------------------------
 
     fn toggle_like(&mut self, id: i64) {
-        if let Err(e) = self.lib.toggle_liked(id) {
-            self.banner(format!("Could not update favorite: {e}"));
-            return;
+        match self.lib.toggle_liked(id) {
+            Ok(liked) => {
+                debug!(track_id = id, liked, "Favorite updated");
+                self.refresh_tracks();
+            }
+            Err(error) => {
+                warn!(track_id = id, %error, "Could not update favorite");
+                self.banner(format!("Could not update favorite: {error}"));
+            }
         }
-        self.refresh_tracks();
     }
 
     fn create_playlist(&mut self, name: &str) {
@@ -633,16 +697,24 @@ impl App {
             return;
         }
         match self.lib.create_playlist(name) {
-            Ok(_) => self.push_playlists(),
-            Err(e) => self.banner(format!("Could not create playlist: {e}")),
+            Ok(id) => {
+                debug!(playlist_id = id, "Playlist saved");
+                self.push_playlists();
+            }
+            Err(error) => {
+                warn!(%error, "Could not create playlist");
+                self.banner(format!("Could not create playlist: {error}"));
+            }
         }
     }
 
     fn delete_playlist(&mut self, id: i64) {
-        if let Err(e) = self.lib.delete_playlist(id) {
-            self.banner(format!("Could not delete playlist: {e}"));
+        if let Err(error) = self.lib.delete_playlist(id) {
+            warn!(playlist_id = id, %error, "Could not delete playlist");
+            self.banner(format!("Could not delete playlist: {error}"));
             return;
         }
+        info!(playlist_id = id, "Playlist deleted");
         self.selected_playlist = None;
         self.song_sorts.remove(&SongList::Playlist(id));
         self.push_playlists();
@@ -668,13 +740,20 @@ impl App {
         if !self.begin_import() {
             return;
         }
+        info!(source = "file", "Playlist import started");
         let db = self.db_path.clone();
-        std::thread::spawn(move || {
-            let result = player_library::playlist_import::read_export(&path)
-                .map_err(|error| error.to_string())
-                .and_then(|playlists| save_import(&db, &playlists));
-            dispatch(Msg::ImportDone(result));
-        });
+        std::thread::Builder::new()
+            .name("playlist-import".into())
+            .spawn(move || {
+                let result = player_library::playlist_import::read_export(&path)
+                    .map_err(|error| {
+                        warn!(%error, "Could not read playlist export");
+                        error.to_string()
+                    })
+                    .and_then(|playlists| save_import(&db, &playlists));
+                dispatch(Msg::ImportDone(result));
+            })
+            .expect("failed to spawn playlist import thread");
     }
 
     fn import_youtube(&mut self, link: &str) {
@@ -682,7 +761,9 @@ impl App {
         if link.is_empty() || !self.begin_import() {
             return;
         }
+        info!(source = "youtube", "Playlist import started");
         if self.net.send(NetCmd::ReadPlaylist { link: link.into(), db: self.db_path.clone() }).is_err() {
+            warn!(reason = "network worker stopped", "Could not queue playlist import");
             self.handle(Msg::ImportDone(Err("Could not start the playlist import. Restart Rust Player and try again".into())));
         }
     }
@@ -691,11 +772,15 @@ impl App {
         if let Some(playlist) = self.selected_playlist.filter(|_| self.view == 4) {
             match self.lib.attach_playlist_file(playlist, position, path) {
                 Ok(true) => {
+                    debug!(playlist_id = playlist, position, "Linked local audio to playlist entry");
                     self.refresh_tracks();
                     self.banner("Audio file added to the playlist.");
                 }
                 Ok(false) => self.refresh_tracks(),
-                Err(error) => self.banner(format!("Could not add the audio file. {error}")),
+                Err(error) => {
+                    warn!(playlist_id = playlist, position, %error, "Could not link playlist audio");
+                    self.banner(format!("Could not add the audio file. {error}"));
+                }
             }
         }
     }
@@ -703,6 +788,7 @@ impl App {
     fn add_to_playlist(&mut self, track: i64, playlist: i64) {
         match self.lib.add_to_playlist(playlist, track) {
             Ok(()) => {
+                debug!(playlist_id = playlist, track_id = track, "Playlist song added");
                 let name = self
                     .lib
                     .playlists()
@@ -712,7 +798,10 @@ impl App {
                     .unwrap_or_default();
                 self.banner(format!("Added to \"{name}\""));
             }
-            Err(e) => self.banner(format!("Could not add to playlist: {e}")),
+            Err(error) => {
+                warn!(playlist_id = playlist, track_id = track, %error, "Could not add playlist song");
+                self.banner(format!("Could not add to playlist: {error}"));
+            }
         }
     }
 
@@ -732,8 +821,12 @@ impl App {
 
     fn remove_from_playlist(&mut self, track: i64) {
         if let Some(pl) = self.selected_playlist.filter(|_| self.view == 4) {
-            if let Err(e) = self.lib.remove_from_playlist(pl, track) {
-                self.banner(format!("Could not remove: {e}"));
+            match self.lib.remove_from_playlist(pl, track) {
+                Ok(()) => debug!(playlist_id = pl, track_id = track, "Playlist song removed"),
+                Err(error) => {
+                    warn!(playlist_id = pl, track_id = track, %error, "Could not remove playlist song");
+                    self.banner(format!("Could not remove: {error}"));
+                }
             }
             self.refresh_tracks();
         }
@@ -742,8 +835,14 @@ impl App {
     fn remove_playlist_entry(&mut self, playlist: i64, position: i64) {
         if self.view == 4 && self.selected_playlist == Some(playlist) {
             match self.lib.remove_playlist_entry(playlist, position) {
-                Ok(()) => self.refresh_tracks(),
-                Err(error) => self.banner(format!("Could not remove the song. {error}")),
+                Ok(()) => {
+                    debug!(playlist_id = playlist, position, "Playlist entry removed");
+                    self.refresh_tracks();
+                }
+                Err(error) => {
+                    warn!(playlist_id = playlist, position, %error, "Could not remove playlist entry");
+                    self.banner(format!("Could not remove the song. {error}"));
+                }
             }
         }
     }
@@ -758,43 +857,55 @@ impl App {
             self.banner("");
         }
 
+        let source = if added_folder.is_some() { "added_folder" } else if announce { "refresh" } else { "startup" };
+        info!(source, "Library scan started");
+        let started = Instant::now();
         let db = self.db_path.clone();
         let music_dir = self.music_dir.clone();
         let download_dir = self.download_dir.clone();
-        std::thread::spawn(move || {
-            // Separate connection: scanning must not block the UI thread.
-            let result = (|| -> player_library::Result<(usize, usize)> {
-                let lib = Library::open(&db)?;
-                if let Some(folder) = added_folder {
-                    std::fs::read_dir(&folder)?;
-                    let count = lib.scan_dir(&folder)?;
-                    lib.add_music_folder(&folder)?;
+        std::thread::Builder::new()
+            .name("library-scan".into())
+            .spawn(move || {
+                // Separate connection: scanning must not block the UI thread.
+                let result = (|| -> player_library::Result<(usize, usize)> {
+                    let lib = Library::open(&db)?;
+                    if let Some(folder) = added_folder {
+                        std::fs::read_dir(&folder)?;
+                        let count = lib.scan_dir(&folder)?;
+                        lib.add_music_folder(&folder)?;
+                        lib.restore_download_video_ids(&download_dir)?;
+                        lib.resolve_playlist_imports()?;
+                        return Ok((count, 0));
+                    }
+
+                    let folders = lib.music_folders()?;
+                    let mut count = lib.scan_dir(&music_dir)?;
+                    let mut unavailable = 0;
+                    for folder in folders.into_iter().filter(|folder| folder != &music_dir) {
+                        if std::fs::read_dir(&folder).is_ok() {
+                            count += lib.scan_dir(&folder)?;
+                        } else {
+                            unavailable += 1;
+                        }
+                    }
+                    // Keep tracks and playlist entries when an added drive is disconnected.
+                    if unavailable == 0 {
+                        lib.prune_missing()?;
+                    }
                     lib.restore_download_video_ids(&download_dir)?;
                     lib.resolve_playlist_imports()?;
-                    return Ok((count, 0));
-                }
-
-                let folders = lib.music_folders()?;
-                let mut count = lib.scan_dir(&music_dir)?;
-                let mut unavailable = 0;
-                for folder in folders.into_iter().filter(|folder| folder != &music_dir) {
-                    if std::fs::read_dir(&folder).is_ok() {
-                        count += lib.scan_dir(&folder)?;
-                    } else {
-                        unavailable += 1;
+                    Ok((count, unavailable))
+                })();
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                match &result {
+                    Ok((songs, unavailable_folders)) => {
+                        info!(source, songs, unavailable_folders, elapsed_ms, "Library scan completed");
                     }
+                    Err(error) => warn!(source, %error, elapsed_ms, "Library scan failed"),
                 }
-                // Keep tracks and playlist entries when an added drive is disconnected.
-                if unavailable == 0 {
-                    lib.prune_missing()?;
-                }
-                lib.restore_download_video_ids(&download_dir)?;
-                lib.resolve_playlist_imports()?;
-                Ok((count, unavailable))
-            })()
-            .map_err(|e| e.to_string());
-            dispatch(Msg::ScanDone { result, announce });
-        });
+                dispatch(Msg::ScanDone { result: result.map_err(|error| error.to_string()), announce });
+            })
+            .expect("failed to spawn library scan thread");
     }
 
     // ---- YouTube ---------------------------------------------------------
@@ -808,17 +919,24 @@ impl App {
             ui.set_searching(true);
             ui.set_banner("".into());
         }
-        let _ = self.net.send(NetCmd::Search(query.to_string()));
+        debug!("YouTube search requested");
+        if self.net.send(NetCmd::Search(query.to_string())).is_err() {
+            warn!(reason = "network worker stopped", "Could not queue YouTube search");
+        }
     }
 
     fn save_youtube_track(&self, video_id: &str) {
         let Some(track) = self.results.iter().find(|result| result.video_id == video_id) else { return };
         match self.lib.save_youtube_track(track) {
-            Ok(_) => {
+            Ok(track_id) => {
+                debug!(track_id, %video_id, "YouTube song saved to library");
                 self.push_results();
                 self.banner("Song added to your library.");
             }
-            Err(error) => self.banner(format!("Could not add the song to your library. {error}")),
+            Err(error) => {
+                warn!(%video_id, %error, "Could not save YouTube song");
+                self.banner(format!("Could not add the song to your library. {error}"));
+            }
         }
     }
 
@@ -844,6 +962,7 @@ impl App {
 
     fn queue_downloads(&mut self, entries: impl IntoIterator<Item = (String, String)>) {
         if let Err(error) = Tools::locate(&app_dir()).and_then(|t| t.require_ffmpeg()) {
+            warn!(kind = logging::download_error_kind(&error), "Downloads could not be queued");
             self.banner(error.to_string());
             return;
         }
@@ -854,8 +973,13 @@ impl App {
             }
             match self.lib.download_track_id(&video_id) {
                 Ok(None) => {}
-                _ => continue,
+                Ok(Some(_)) => continue,
+                Err(error) => {
+                    warn!(%video_id, %error, "Could not check whether song is downloaded");
+                    continue;
+                }
             }
+            debug!(%video_id, "Download queued");
             self.jobs.retain(|job| job.video_id != video_id);
             self.jobs.push(Job { video_id: video_id.clone(), title, state: JobState::Queued });
             self.queued_downloads.push_back(video_id);
@@ -863,6 +987,7 @@ impl App {
         }
         self.pump_downloads();
         self.refresh_download_views();
+        info!(added, queued = self.queued_downloads.len(), active = self.active_downloads.len(), "Download queue updated");
         self.banner(match added {
             0 => "All available songs are already downloaded or queued.".into(),
             1 => "Queued 1 song. See Downloads for progress.".into(),
@@ -876,8 +1001,10 @@ impl App {
             let Some(video_id) = self.queued_downloads.pop_front() else { break };
             let (tx, cancel) = watch::channel(false);
             if self.net.send(NetCmd::Download { video_id: video_id.clone(), out_dir: self.download_dir.clone(), cancel }).is_ok() {
+                debug!(%video_id, "Download dispatched");
                 self.active_downloads.insert(video_id, tx);
             } else {
+                warn!(%video_id, reason = "network worker stopped", "Could not dispatch download");
                 self.set_job_state(&video_id, JobState::Failed { reason: "Restart Rust Player and try again".into() });
             }
         }
@@ -885,8 +1012,10 @@ impl App {
 
     fn cancel_download(&mut self, video_id: &str) {
         if let Some(cancel) = self.active_downloads.get(video_id) {
+            debug!(%video_id, "Requested cancellation for active download");
             let _ = cancel.send(true);
         } else if let Some(index) = self.queued_downloads.iter().position(|id| id == video_id) {
+            info!(%video_id, "Queued download canceled");
             self.queued_downloads.remove(index);
             self.set_job_state(video_id, JobState::Failed { reason: DownloadError::Cancelled.to_string() });
             self.refresh_download_views();
@@ -903,6 +1032,11 @@ impl App {
 
     fn set_job_state(&mut self, video_id: &str, state: JobState) {
         if let Some(job) = self.jobs.iter_mut().find(|j| j.video_id == video_id) {
+            if std::mem::discriminant(&job.state) != std::mem::discriminant(&state)
+                && !matches!(state, JobState::Failed { .. })
+            {
+                debug!(%video_id, phase = %state.label(), "Download phase changed");
+            }
             job.state = state;
         }
     }
@@ -997,20 +1131,25 @@ impl App {
                 self.active_downloads.remove(&video_id);
                 match result {
                     Ok(path) => {
+                        let indexing_started = Instant::now();
                         self.set_job_state(&video_id, JobState::Indexing);
                         let mut meta = player_library::read_metadata(&path);
                         meta.video_id = Some(video_id.clone());
                         match self.lib.upsert_track(&meta) {
-                            Ok(_) => {
+                            Ok(track_id) => {
+                                info!(%video_id, track_id, elapsed_ms = indexing_started.elapsed().as_millis() as u64, "Download indexed");
                                 self.set_job_state(&video_id, JobState::Done { path });
                                 if let Err(error) = self.lib.resolve_playlist_imports() {
                                     warn!("could not match imported playlist tracks: {error}");
                                 }
                             }
-                            Err(e) => self.set_job_state(
-                                &video_id,
-                                JobState::Failed { reason: format!("saved, but indexing failed: {e}") },
-                            ),
+                            Err(error) => {
+                                warn!(%video_id, %error, "Download finished but indexing failed");
+                                self.set_job_state(
+                                    &video_id,
+                                    JobState::Failed { reason: format!("saved, but indexing failed: {error}") },
+                                );
+                            }
                         }
                     }
                     Err(e) => self.set_job_state(&video_id, JobState::Failed { reason: e.to_string() }),
@@ -1059,9 +1198,24 @@ fn app_dir() -> PathBuf {
 }
 
 fn save_import(db: &Path, playlists: &[ImportedPlaylist]) -> Result<Vec<i64>, String> {
-    Library::open(db)
-        .and_then(|lib| lib.import_playlists(playlists))
-        .map_err(|error| error.to_string())
+    let started = Instant::now();
+    let result = Library::open(db).and_then(|lib| lib.import_playlists(playlists));
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(ids) => {
+            info!(
+                playlists = ids.len(),
+                songs = playlists.iter().map(|playlist| playlist.tracks.len()).sum::<usize>(),
+                elapsed_ms,
+                "Playlist import indexed"
+            );
+            Ok(ids)
+        }
+        Err(error) => {
+            warn!(%error, elapsed_ms, "Could not index playlist import");
+            Err(error.to_string())
+        }
+    }
 }
 
 fn seed() -> u64 {
@@ -1073,6 +1227,7 @@ fn seed() -> u64 {
 
 fn main() {
     if let Err(error) = run() {
+        tracing::error!(%error, "Rust Player could not start");
         eprintln!("Rust Player could not start: {error}");
         #[cfg(windows)]
         rfd::MessageDialog::new()
@@ -1086,11 +1241,10 @@ fn main() {
 
 fn run() -> Result<(), slint::PlatformError> {
     // Start logging first so a failure during startup is recorded too.
-    let log_path = directories::ProjectDirs::from("", "", "RustPlayer")
-        .map(|d| d.data_dir().join("rustplayer.log"));
-    if let Some(path) = log_path {
-        let _ = logging::init(&path);
-    }
+    let db_path = directories::ProjectDirs::from("", "", "RustPlayer")
+        .map(|d| d.data_dir().join("library.db"))
+        .unwrap_or_else(|| PathBuf::from("library.db"));
+    logging::init(&db_path.with_file_name("rustplayer.log"));
     match Tools::locate(&app_dir()) {
         Ok(tools) => {
             let local = app_dir().join("tools");
@@ -1107,10 +1261,6 @@ fn run() -> Result<(), slint::PlatformError> {
         .and_then(|u| u.audio_dir().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("Music"));
     let download_dir = music_dir.join("RustPlayer");
-    let db_path = directories::ProjectDirs::from("", "", "RustPlayer")
-        .map(|d| d.data_dir().join("library.db"))
-        .unwrap_or_else(|| PathBuf::from("library.db"));
-
     let lib = Library::open(&db_path)
         .map_err(|e| slint::PlatformError::Other(format!("cannot open library: {e}")))?;
 
@@ -1297,7 +1447,11 @@ fn run() -> Result<(), slint::PlatformError> {
     ui.on_update_ytdlp(|| {
         with_app(|a| {
             a.banner("Updating yt-dlp...");
-            let _ = a.net.send(NetCmd::UpdateYtdlp);
+            if a.net.send(NetCmd::UpdateYtdlp).is_ok() {
+                info!("yt-dlp update requested");
+            } else {
+                warn!(reason = "network worker stopped", "Could not queue yt-dlp update");
+            }
         });
     });
 
@@ -1308,7 +1462,9 @@ fn run() -> Result<(), slint::PlatformError> {
         a.scan_music(None, false);
     });
 
-    ui.run()
+    ui.run()?;
+    info!("Rust Player exited");
+    Ok(())
 }
 
 #[cfg(test)]
