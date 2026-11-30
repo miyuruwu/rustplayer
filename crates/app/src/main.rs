@@ -7,6 +7,7 @@
 slint::include_modules!();
 
 use std::cell::RefCell;
+use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,7 +16,7 @@ use player_audio::{AudioCmd, AudioEngine, AudioEvent};
 use player_core::queue::Queue;
 use player_core::{format_duration, ImportedPlaylist, JobState, RepeatMode, SearchResult, Track};
 use player_downloader::{AudioFormat, DownloadError, Tools};
-use player_library::{Library, PlaylistEntry};
+use player_library::{Download, Library, PlaylistEntry};
 use slint::{ComponentHandle, ModelRc, VecModel};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -176,6 +177,20 @@ struct Job {
     state: JobState,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SongList {
+    Library,
+    Liked,
+    Playlist(i64),
+}
+
+#[derive(Clone, Copy)]
+enum SongSort {
+    Name = 0,
+    DateAdded = 1,
+    Original = 2,
+}
+
 struct App {
     ui: slint::Weak<AppWindow>,
     lib: Library,
@@ -191,6 +206,7 @@ struct App {
     filter: String,
     selected_playlist: Option<i64>,
     displayed: Vec<PlaylistEntry>,
+    song_sorts: HashMap<SongList, SongSort>,
 
     now: Option<Track>,
     online: Option<OnlinePlayback>,
@@ -204,6 +220,7 @@ struct App {
     jobs: Vec<Job>,
     queued_downloads: VecDeque<String>,
     active_downloads: HashMap<String, watch::Sender<bool>>,
+    pending_download_delete: Option<Download>,
 }
 
 impl App {
@@ -240,6 +257,7 @@ impl App {
             ui.set_list_title(title.into());
             ui.set_banner("".into());
             ui.set_selected_playlist(self.selected_playlist.map(|i| i as i32).unwrap_or(-1));
+            ui.set_song_sort_index(self.song_sort() as i32);
         }
         match view {
             0 | 1 | 4 => self.refresh_tracks(),
@@ -247,6 +265,37 @@ impl App {
             3 => self.push_jobs(),
             _ => {}
         }
+    }
+
+    fn song_list(&self) -> Option<SongList> {
+        match self.view {
+            0 => Some(SongList::Library),
+            1 => Some(SongList::Liked),
+            4 => self.selected_playlist.map(SongList::Playlist),
+            _ => None,
+        }
+    }
+
+    fn song_sort(&self) -> SongSort {
+        match self.song_list() {
+            Some(list) => self.song_sorts.get(&list).copied().unwrap_or(match list {
+                SongList::Liked => SongSort::Name,
+                _ => SongSort::Original,
+            }),
+            None => SongSort::Original,
+        }
+    }
+
+    fn set_song_sort(&mut self, index: i32) {
+        let Some(list) = self.song_list() else { return };
+        let sort = match index {
+            0 => SongSort::Name,
+            1 => SongSort::DateAdded,
+            2 => SongSort::Original,
+            _ => return,
+        };
+        self.song_sorts.insert(list, sort);
+        self.refresh_tracks();
     }
 
     fn refresh_tracks(&mut self) {
@@ -258,7 +307,17 @@ impl App {
             _ => return,
         };
         match loaded {
-            Ok(tracks) => {
+            Ok(mut tracks) => {
+                match self.song_sort() {
+                    SongSort::Name => tracks.sort_by_cached_key(|entry| match entry {
+                        PlaylistEntry::Track { track, .. } => track.title.to_lowercase(),
+                        PlaylistEntry::Unavailable { title, .. } => title.to_lowercase(),
+                    }),
+                    SongSort::DateAdded => tracks.sort_by_key(|entry| {
+                        Reverse(entry.track().map(|track| (track.added_at, track.id)))
+                    }),
+                    SongSort::Original => {}
+                }
                 self.displayed = tracks;
                 self.push_tracks();
             }
@@ -585,6 +644,7 @@ impl App {
             return;
         }
         self.selected_playlist = None;
+        self.song_sorts.remove(&SongList::Playlist(id));
         self.push_playlists();
         self.set_view(0);
     }
@@ -1071,6 +1131,7 @@ fn run() -> Result<(), slint::PlatformError> {
         filter: String::new(),
         selected_playlist: None,
         displayed: Vec::new(),
+        song_sorts: HashMap::new(),
         now: None,
         online: None,
         skip_non_music: true,
@@ -1082,6 +1143,7 @@ fn run() -> Result<(), slint::PlatformError> {
         jobs: Vec::new(),
         queued_downloads: VecDeque::new(),
         active_downloads: HashMap::new(),
+        pending_download_delete: None,
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
 
@@ -1126,7 +1188,12 @@ fn run() -> Result<(), slint::PlatformError> {
     ui.on_remove_playlist_entry(|playlist, position| {
         with_app(|a| a.remove_playlist_entry(playlist as i64, position as i64));
     });
-    ui.on_delete_download(|track| delete_download::confirm_delete_download(track as i64));
+    ui.on_delete_download(|track| {
+        with_app(|a| a.ask_to_delete_download(track as i64));
+    });
+    ui.on_finish_delete_download(|confirmed| {
+        with_app(|a| a.finish_delete_download(confirmed));
+    });
     ui.on_navigate(|view| {
         with_app(|a| a.set_view(view));
     });
@@ -1144,6 +1211,9 @@ fn run() -> Result<(), slint::PlatformError> {
             a.filter = text.to_string();
             a.refresh_tracks();
         });
+    });
+    ui.on_sort_songs(|index| {
+        with_app(|a| a.set_song_sort(index));
     });
     ui.on_search_youtube(|q| {
         with_app(|a| a.search_youtube(q.as_str()));
@@ -1287,6 +1357,7 @@ mod tests {
             filter: String::new(),
             selected_playlist: Some(playlist),
             displayed: Vec::new(),
+            song_sorts: HashMap::new(),
             now: None,
             online: None,
             skip_non_music: true,
@@ -1298,6 +1369,7 @@ mod tests {
             jobs: Vec::new(),
             queued_downloads: VecDeque::new(),
             active_downloads: HashMap::new(),
+            pending_download_delete: None,
         };
         app.refresh_tracks();
         app.play_index(0);
@@ -1320,5 +1392,29 @@ mod tests {
         app.queue.set_repeat(RepeatMode::All);
         app.on_track_ended();
         assert_eq!(app.queue.current(), Some(first));
+
+        let displayed_ids = |app: &App| {
+            app.displayed
+                .iter()
+                .map(|entry| entry.track().map(|track| track.id))
+                .collect::<Vec<_>>()
+        };
+        app.set_song_sort(SongSort::DateAdded as i32);
+        assert_eq!(displayed_ids(&app), [Some(last), Some(first), Some(local), None]);
+        app.set_song_sort(SongSort::Name as i32);
+        assert_eq!(displayed_ids(&app), [Some(first), Some(last), Some(local), None]);
+        app.play_index(0);
+        app.next();
+        assert_eq!(app.queue.current(), Some(last));
+
+        app.set_view(0);
+        assert!(matches!(app.song_sort(), SongSort::Original));
+        app.filter = "local".into();
+        app.set_song_sort(SongSort::DateAdded as i32);
+        assert_eq!(displayed_ids(&app), [Some(local)]);
+        app.open_playlist(playlist);
+        assert!(matches!(app.song_sort(), SongSort::Name));
+        app.set_song_sort(SongSort::Original as i32);
+        assert_eq!(displayed_ids(&app), [Some(first), None, Some(local), Some(last)]);
     }
 }

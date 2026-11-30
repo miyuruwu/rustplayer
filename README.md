@@ -38,7 +38,7 @@ Right-click a downloaded song and choose **Delete download…** to delete its lo
 Install the stable Rust toolchain with [rustup](https://rustup.rs/).
 
 - **Windows** — Use the MSVC Rust toolchain and install the Desktop development with C++ workload from the Visual Studio Build Tools.
-- **Ubuntu and Debian** — Install the build tools and desktop development headers with `sudo apt install build-essential pkg-config libasound2-dev libfontconfig-dev libwayland-dev`. The music folder picker uses XDG Desktop Portal or Zenity. The download deletion confirmation uses Zenity.
+- **Ubuntu and Debian** — Install the build tools and desktop development headers with `sudo apt install build-essential pkg-config libasound2-dev libfontconfig-dev libwayland-dev`. The music folder picker uses XDG Desktop Portal or Zenity.
 
 Run this command from the repository root.
 

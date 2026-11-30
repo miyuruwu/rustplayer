@@ -16,6 +16,7 @@ pub struct Track {
     pub album: String,
     pub duration_ms: u64,
     pub liked: bool,
+    pub added_at: i64,
 }
 
 impl Track {

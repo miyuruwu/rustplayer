@@ -1,4 +1,4 @@
-import { Button, CheckBox, LineEdit, ListView } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ListView } from "std-widgets.slint";
 
 export struct TrackRow {
     id: int,
@@ -225,6 +225,7 @@ export component AppWindow inherits Window {
     in property <bool> can-download-playlist;
     in-out property <string> library-filter;
     in-out property <string> youtube-query;
+    in-out property <int> song-sort-index: 2;
 
     in property <[TrackRow]> tracks;
     in property <[SearchRow]> results;
@@ -246,6 +247,21 @@ export component AppWindow inherits Window {
     in property <bool> shuffle;
     in-out property <float> volume: 0.8;
     in-out property <int> menu-track: -1;
+    private property <string> delete-download-title;
+    private property <string> delete-download-path;
+    private property <bool> delete-confirmation-open: delete-confirmation.is-open;
+
+    public function show-delete-download(title: string, path: string) {
+        root.delete-download-title = title;
+        root.delete-download-path = path;
+        delete-confirmation.show();
+    }
+
+    changed delete-confirmation-open => {
+        if !root.delete-confirmation-open {
+            root.finish-delete-download(false);
+        }
+    }
 
     callback play-track(int);
     callback play-saved-track(int);
@@ -262,11 +278,13 @@ export component AppWindow inherits Window {
     callback remove-from-playlist(int);
     callback remove-playlist-entry(int, int);
     callback delete-download(int);
+    callback finish-delete-download(bool);
     callback navigate(int);
     callback open-playlist(int);
     callback create-playlist(string);
     callback delete-playlist(int);
     callback filter-changed(string);
+    callback sort-songs(int);
     callback search-youtube(string);
     callback download-track(string, string);
     callback download-all();
@@ -312,7 +330,7 @@ export component AppWindow inherits Window {
                         clicked => { root.navigate(1); }
                     }
                     NavButton {
-                        text: "Search YouTube";
+                        text: "Search";
                         active: root.view == 2;
                         clicked => { root.navigate(2); }
                     }
@@ -338,6 +356,7 @@ export component AppWindow inherits Window {
                     }
                     new_name := LineEdit {
                         placeholder-text: "New playlist name";
+                        horizontal-alignment: center;
                         accepted(t) => {
                             root.create-playlist(t);
                             self.text = "";
@@ -422,10 +441,28 @@ export component AppWindow inherits Window {
                 // Library / liked / playlist
                 if root.view == 0 || root.view == 1 || root.view == 4: VerticalLayout {
                     spacing: 10px;
-                    if root.view == 0: LineEdit {
-                        text <=> root.library-filter;
-                        placeholder-text: "Filter by title, artist or album";
-                        edited(t) => { root.filter-changed(t); }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        vertical-stretch: 0;
+                        if root.view == 0: LineEdit {
+                            text <=> root.library-filter;
+                            placeholder-text: "Filter by title, artist or album";
+                            edited(t) => { root.filter-changed(t); }
+                        }
+                        if root.view != 0: Rectangle { horizontal-stretch: 1; }
+                        Text {
+                            text: "Sort by";
+                            color: #aab0bc;
+                            vertical-alignment: center;
+                        }
+                        ComboBox {
+                            width: 168px;
+                            accessible-label: "Sort songs";
+                            model: root.view == 1 ? ["Name", "Date added"]
+                                : ["Name", "Date added", root.view == 4 ? "Playlist order" : "Artist / album"];
+                            current-index <=> root.song-sort-index;
+                            selected => { root.sort-songs(self.current-index); }
+                        }
                     }
                     if root.view == 0 && root.scanning: Text {
                         text: "Looking for music in your folders…";
@@ -790,7 +827,7 @@ export component AppWindow inherits Window {
         }
     }
 
-    // ---- "add to playlist" overlay (must be last so it draws on top) -------
+    // ---- "add to playlist" overlay --------------------------------------
     if root.menu-track >= 0: Rectangle {
         background: #000000b0;
         TouchArea {
@@ -829,6 +866,73 @@ export component AppWindow inherits Window {
                 Pill {
                     text: "Cancel";
                     clicked => { root.menu-track = -1; }
+                }
+            }
+        }
+    }
+
+    delete-confirmation := PopupWindow {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+
+        Rectangle {
+            background: #00000099;
+            TouchArea {
+                clicked => { delete-confirmation.close(); }
+            }
+            Rectangle {
+                width: 480px;
+                height: confirmation-content.preferred-height;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: #3a3f4b;
+                background: #1f232d;
+                TouchArea { }
+                confirmation-content := VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+                    Text {
+                        text: "Delete downloaded song?";
+                        color: #ffffff;
+                        font-size: 18px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.delete-download-title;
+                        color: #f1f3f5;
+                        wrap: char-wrap;
+                    }
+                    Text {
+                        text: root.delete-download-path;
+                        color: #aab0bc;
+                        font-size: 12px;
+                        wrap: char-wrap;
+                    }
+                    Text {
+                        text: "This permanently deletes the local file. The song stays in your library and playlists for streaming.";
+                        color: #c7cdd7;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+                        Button {
+                            text: "Cancel";
+                            clicked => { delete-confirmation.close(); }
+                        }
+                        Button {
+                            text: "Delete download";
+                            clicked => {
+                                root.finish-delete-download(true);
+                                delete-confirmation.close();
+                            }
+                        }
+                    }
                 }
             }
         }

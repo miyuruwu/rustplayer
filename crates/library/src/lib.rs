@@ -105,7 +105,7 @@ CREATE TABLE IF NOT EXISTS imported_playlist_items (
 CREATE INDEX IF NOT EXISTS idx_imported_playlist_track ON imported_playlist_items(track_id);
 ";
 
-const TRACK_COLS: &str = "id, path, title, artist, album, duration_ms, liked, video_id";
+const TRACK_COLS: &str = "id, path, title, artist, album, duration_ms, liked, video_id, added_at";
 
 // Reserve a key for online sources without changing the legacy UNIQUE path column.
 fn online_key(video_id: &str) -> String {
@@ -125,6 +125,7 @@ fn row_to_track(r: &rusqlite::Row) -> rusqlite::Result<Track> {
         album: r.get(4)?,
         duration_ms: r.get::<_, i64>(5)? as u64,
         liked: r.get::<_, i64>(6)? != 0,
+        added_at: r.get(8)?,
     })
 }
 
@@ -238,7 +239,10 @@ impl Library {
             params![scanned, saved],
         )?;
         conn.execute(
-            "UPDATE tracks SET liked = MAX(liked, (SELECT liked FROM tracks WHERE id = ?1)) WHERE id = ?2",
+            "UPDATE tracks SET
+                liked = MAX(liked, (SELECT liked FROM tracks WHERE id = ?1)),
+                added_at = MIN(added_at, (SELECT added_at FROM tracks WHERE id = ?1))
+             WHERE id = ?2",
             params![scanned, saved],
         )?;
         conn.execute("DELETE FROM tracks WHERE id = ?1", [scanned])?;
@@ -419,24 +423,24 @@ impl Library {
                 SELECT *, ROW_NUMBER() OVER (PARTITION BY track_id ORDER BY position) AS occurrence
                 FROM entries
              )
-             SELECT t.id, t.path, t.title, t.artist, t.album, t.duration_ms, t.liked, t.video_id,
+             SELECT t.id, t.path, t.title, t.artist, t.album, t.duration_ms, t.liked, t.video_id, t.added_at,
                     e.position, e.imported, e.title, e.artist
              FROM ordered e LEFT JOIN tracks t ON t.id = e.track_id
              WHERE e.track_id IS NULL OR e.occurrence = 1
              ORDER BY e.position",
         )?;
         let rows = stmt.query_map([playlist_id], |row| {
-            let position = row.get(8)?;
+            let position = row.get(9)?;
             if row.get::<_, Option<TrackId>>(0)?.is_some() {
                 Ok(PlaylistEntry::Track {
                     track: row_to_track(row)?,
-                    import_position: (row.get::<_, i64>(9)? != 0).then_some(position),
+                    import_position: (row.get::<_, i64>(10)? != 0).then_some(position),
                 })
             } else {
                 Ok(PlaylistEntry::Unavailable {
                     position,
-                    title: row.get(10)?,
-                    artist: row.get(11)?,
+                    title: row.get(11)?,
+                    artist: row.get(12)?,
                 })
             }
         })?;
@@ -654,6 +658,9 @@ mod tests {
 
         let file = nt("/music/Saved song.mp3", "Saved song", "Artist");
         let scanned = lib.upsert_track(&file).unwrap();
+        lib.conn
+            .execute("UPDATE tracks SET added_at = 100 WHERE id = ?1", [scanned])
+            .unwrap();
         let playlist = lib.create_playlist("Mixed sources").unwrap();
         lib.add_to_playlist(playlist, scanned).unwrap();
         lib.set_liked(scanned, true).unwrap();
@@ -667,6 +674,7 @@ mod tests {
         assert_eq!(lib.all_tracks().unwrap().len(), 1);
         let downloaded = lib.playlist_tracks(playlist).unwrap().pop().unwrap();
         assert_eq!(downloaded.id, saved);
+        assert_eq!(downloaded.added_at, 100);
         assert!(downloaded.path.is_some() && downloaded.liked);
     }
 
