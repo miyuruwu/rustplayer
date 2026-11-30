@@ -1,5 +1,5 @@
 use player_audio::{AudioCmd, OnlineAudio};
-use player_core::{format_duration, SearchResult};
+use player_core::{format_duration, SearchResult, TrackId};
 use player_downloader::{DownloadError, YoutubeAudio};
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -8,6 +8,7 @@ use crate::{App, NetCmd};
 
 pub(super) struct OnlinePlayback {
     pub(super) track: SearchResult,
+    pub(super) track_id: Option<TrackId>,
     resolved: Option<YoutubeAudio>,
     cancel: Option<watch::Sender<()>>,
     requested_markers: bool,
@@ -58,7 +59,13 @@ fn judge_end(state: &mut ResumeState, position_ms: u64, duration_ms: u64) -> End
 }
 
 impl App {
-    pub(super) fn request_online(&mut self, track: SearchResult, position: u64, playing: bool) {
+    pub(super) fn request_online(
+        &mut self,
+        track: SearchResult,
+        track_id: Option<TrackId>,
+        position: u64,
+        playing: bool,
+    ) {
         self.generation += 1;
         info!(
             video_id = %track.video_id,
@@ -90,15 +97,16 @@ impl App {
         self.ended = false;
         self.show_position(position);
         self.banner("");
-        self.push_tracks();
         let video_id = track.video_id.clone();
         self.online = Some(OnlinePlayback {
             track,
+            track_id,
             resolved: None,
             cancel: Some(cancel),
             requested_markers: self.skip_non_music,
             resume: ResumeState::default(),
         });
+        self.push_tracks();
         if self
             .net
             .send(NetCmd::ResolveOnline {
@@ -215,7 +223,7 @@ impl App {
             if online.requested_markers {
                 self.online_position(self.position_ms);
             } else {
-                self.request_online(online.track.clone(), self.position_ms, self.playing);
+                self.request_online(online.track.clone(), online.track_id, self.position_ms, self.playing);
             }
         }
     }

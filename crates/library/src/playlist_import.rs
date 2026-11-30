@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use player_core::{is_youtube_video_id, ImportedPlaylist, ImportedTrack, TrackId};
-use rusqlite::{params, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use serde::Deserialize;
 
-use crate::{Library, Result as LibraryResult};
+use crate::{save_youtube_source, Library, Result as LibraryResult};
 
 impl Library {
     pub fn import_playlists(&self, playlists: &[ImportedPlaylist]) -> LibraryResult<Vec<i64>> {
@@ -45,6 +45,7 @@ impl Library {
             }
             ids.push(id);
         }
+        Self::resolve_import_entries(&tx, None)?;
         tx.commit()?;
         Ok(ids)
     }
@@ -53,20 +54,38 @@ impl Library {
         &self,
         playlist_id: i64,
     ) -> LibraryResult<Vec<(i64, ImportedTrack)>> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let unmatched = Self::resolve_import_entries(&tx, Some(playlist_id))?;
+        tx.commit()?;
+        Ok(unmatched)
+    }
+
+    pub fn resolve_playlist_imports(&self) -> LibraryResult<()> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        Self::resolve_import_entries(&tx, None)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn resolve_import_entries(
+        conn: &Connection,
+        playlist_id: Option<i64>,
+    ) -> LibraryResult<Vec<(i64, ImportedTrack)>> {
         let pending = {
-            let mut stmt = tx.prepare(
-                "SELECT position, title, artist, album, video_id FROM imported_playlist_items
-                 WHERE playlist_id = ?1 AND track_id IS NULL ORDER BY position",
+            let mut stmt = conn.prepare(
+                "SELECT playlist_id, position, title, artist, album, video_id FROM imported_playlist_items
+                 WHERE track_id IS NULL AND (?1 IS NULL OR playlist_id = ?1)
+                 ORDER BY playlist_id, position",
             )?;
             let rows = stmt.query_map([playlist_id], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
                     ImportedTrack {
-                        title: row.get(1)?,
-                        artist: row.get(2)?,
-                        album: row.get(3)?,
-                        video_id: row.get(4)?,
+                        title: row.get(2)?,
+                        artist: row.get(3)?,
+                        album: row.get(4)?,
+                        video_id: row.get(5)?,
                     },
                 ))
             })?;
@@ -79,7 +98,10 @@ impl Library {
         let mut by_video = HashMap::new();
         let mut by_song: HashMap<_, Vec<_>> = HashMap::new();
         {
-            let mut stmt = tx.prepare("SELECT id, title, artist, album, video_id FROM tracks")?;
+            let mut stmt = conn.prepare(
+                "SELECT id, title, artist, album, video_id,
+                        video_id IS NOT NULL AND path = 'youtube:' || video_id FROM tracks",
+            )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let id: TrackId = row.get(0)?;
@@ -89,7 +111,8 @@ impl Library {
                 if let Some(video_id) = row.get::<_, Option<String>>(4)? {
                     by_video.insert(video_id, id);
                 }
-                if !title.trim().is_empty() && !artist.trim().is_empty() {
+                let online = row.get::<_, bool>(5)?;
+                if !online && !title.trim().is_empty() && !artist.trim().is_empty() {
                     by_song
                         .entry((normalized(&title), normalized(&artist)))
                         .or_default()
@@ -100,10 +123,10 @@ impl Library {
 
         let mut unmatched = Vec::new();
         {
-            let mut update = tx.prepare_cached(
+            let mut update = conn.prepare_cached(
                 "UPDATE imported_playlist_items SET track_id = ?3 WHERE playlist_id = ?1 AND position = ?2",
             )?;
-            for (position, item) in pending {
+            for (playlist_id, position, item) in pending {
                 let id = item
                     .video_id
                     .as_ref()
@@ -124,6 +147,12 @@ impl Library {
                         let first = matches.next()?;
                         matches.next().is_none().then_some(first.0)
                     });
+                let id = match (id, item.video_id.as_deref()) {
+                    (None, Some(video_id)) if is_youtube_video_id(video_id) => {
+                        Some(save_youtube_source(conn, video_id, &item.title, &item.artist, 0)?)
+                    }
+                    _ => id,
+                };
                 if let Some(id) = id {
                     update.execute(params![playlist_id, position, id])?;
                 } else {
@@ -131,7 +160,6 @@ impl Library {
                 }
             }
         }
-        tx.commit()?;
         Ok(unmatched)
     }
 
@@ -152,7 +180,12 @@ impl Library {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let track_id = self.upsert_track(&metadata)?;
         let changed = tx.execute(
-            "UPDATE imported_playlist_items SET track_id = ?3 WHERE playlist_id = ?1 AND position = ?2 AND track_id IS NULL",
+            "UPDATE imported_playlist_items SET track_id = ?3
+             WHERE playlist_id = ?1 AND position = ?2 AND (
+                 track_id IS NULL OR EXISTS (
+                     SELECT 1 FROM tracks WHERE id = track_id AND path = 'youtube:' || video_id
+                 )
+             )",
             params![playlist_id, position, track_id],
         )?;
         if changed == 0 {
@@ -160,6 +193,14 @@ impl Library {
         }
         tx.commit()?;
         Ok(true)
+    }
+
+    pub fn remove_playlist_entry(&self, playlist_id: i64, position: i64) -> LibraryResult<()> {
+        self.conn.execute(
+            "DELETE FROM imported_playlist_items WHERE playlist_id = ?1 AND position = ?2",
+            params![playlist_id, position],
+        )?;
+        Ok(())
     }
 }
 
@@ -341,7 +382,7 @@ fn parse_csv(name: &str, contents: &[u8]) -> Result<ImportedPlaylist, ImportErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::NewTrack;
+    use crate::{NewTrack, PlaylistEntry};
 
     #[test]
     fn reads_takeout_and_quoted_spotify_rows() {
@@ -355,6 +396,43 @@ mod tests {
         let from_spotify = parse_csv("Spotify", spotify.as_bytes()).unwrap();
         assert_eq!(from_spotify.tracks[0].title, "Hello, World");
         assert_eq!(from_spotify.tracks[0].artist, "Björk");
+    }
+
+    #[test]
+    fn existing_imports_keep_online_local_and_unavailable_songs_in_order() {
+        let lib = Library::open_in_memory().unwrap();
+        let playlist = lib.create_playlist("Existing import").unwrap();
+        let local = lib.upsert_track(&NewTrack {
+            path: "Downloaded.mp3".into(),
+            title: "Downloaded".into(),
+            video_id: Some("dQw4w9WgXcQ".into()),
+            ..Default::default()
+        }).unwrap();
+        // Older versions left these rows unlinked until a matching file was found.
+        for (position, title, video_id) in [
+            (0, "Online", Some("abc_def-123")),
+            (1, "Unmatched", None),
+            (2, "Downloaded", Some("dQw4w9WgXcQ")),
+        ] {
+            lib.conn.execute(
+                "INSERT INTO imported_playlist_items (playlist_id, position, title, artist, album, video_id)
+                 VALUES (?1, ?2, ?3, '', '', ?4)",
+                params![playlist, position, title, video_id],
+            ).unwrap();
+        }
+
+        lib.resolve_playlist_imports().unwrap();
+        let entries = lib.playlist_entries(playlist).unwrap();
+        assert_eq!(entries.len(), 3);
+        let online = entries[0].track().unwrap();
+        assert!(online.path.is_none());
+        assert_eq!(online.video_id.as_deref(), Some("abc_def-123"));
+        assert_eq!(lib.youtube_track("abc_def-123").unwrap().unwrap().id, online.id);
+        assert!(matches!(entries[1], PlaylistEntry::Unavailable { position: 1, .. }));
+        assert_eq!(entries[2].track().unwrap().id, local);
+        assert!(entries[2].track().unwrap().path.is_some());
+        lib.remove_playlist_entry(playlist, 1).unwrap();
+        assert_eq!(lib.playlist_entries(playlist).unwrap().len(), 2);
     }
 
     #[test]

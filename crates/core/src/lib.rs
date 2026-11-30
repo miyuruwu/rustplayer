@@ -9,7 +9,8 @@ pub type TrackId = i64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Track {
     pub id: TrackId,
-    pub path: PathBuf,
+    pub path: Option<PathBuf>,
+    pub video_id: Option<String>,
     pub title: String,
     pub artist: String,
     pub album: String,

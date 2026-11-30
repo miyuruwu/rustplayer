@@ -8,7 +8,7 @@ Rust Player is a lightweight desktop music player built in Rust with Slint. It s
 2. In File Explorer, right-click the ZIP and choose **Extract All**.
 3. Open the extracted folder and double-click **rustplayer.exe**.
 
-Rust Player checks your Music folder automatically. If your songs are elsewhere, click **Add music folder…** in the Library and choose the folder that contains them. Click a song to play it. When you add more files to one of those folders, click **Refresh library**. The app remembers the folders you add and leaves your music files where they are.
+Rust Player checks your Music folder automatically. If your songs are elsewhere, click **Add music folder…** in the Library and choose the folder that contains them. Click a song to play it. Right-click a song to like it or add it to a playlist. When you add more files to one of those folders, click **Refresh library**. The app remembers the folders you add and leaves your music files where they are.
 
 ### Import Spotify and YouTube Music playlists
 
@@ -17,7 +17,7 @@ Click **Import playlists…** in the sidebar.
 - **Spotify** — Request your [Spotify account data](https://www.spotify.com/account/privacy/). Extract the downloaded ZIP and choose a `Playlist*.json` file. You can also import a CSV with track and artist columns, such as `Track Name` and `Artist Name(s)`.
 - **YouTube Music** — Paste a public or unlisted playlist link. This uses the optional `yt-dlp` tool below. For private playlists, extract your [Google Takeout](https://takeout.google.com/) export of YouTube and YouTube Music and choose the playlist's video CSV.
 
-Rust Player creates local playlists and matches songs by YouTube video ID or song title and artist. Unmatched songs stay visible under **Missing from your music library**. Choose an audio file you already have for any missing song, or add its folder to your library for automatic matching. The import copies playlist information. Playable audio comes from your local library or an explicit download.
+Rust Player matches imported songs by YouTube video ID or song title and artist. Downloaded and **Online only** songs play in playlist order. YouTube songs imported for streaming also appear in your Library. Songs without a matching file or YouTube video ID appear as **Unavailable** in the same list. Right-click one and choose **Choose audio file…** to link a local copy, or use **Remove from playlist** to drop the entry.
 
 ### Optional YouTube features
 
@@ -27,11 +27,11 @@ YouTube downloads also need a JavaScript runtime for `yt-dlp`. Its setup guide r
 
 Use the download feature for content you have permission to download. If YouTube changes break integration, update `yt-dlp` using the app's **Update yt-dlp** button or the package manager you installed it with.
 
-Use **Play online** to stream a YouTube search result or a YouTube track in an imported playlist. Online playback uses `yt-dlp` and FFmpeg. **Skip non-music parts (SponsorBlock)** skips community-marked sponsor breaks and non-music sections such as talking and skits. You can turn it off in **Search YouTube** or from the player while streaming.
+Right-click a YouTube search result and choose **Add to library** to save it for streaming. Click any playable song to start playback. The Library and playlists use a local copy when available and stream songs marked **Online only**. Online playback uses `yt-dlp` and FFmpeg. **Skip non-music parts (SponsorBlock)** skips community-marked sponsor breaks and non-music sections such as talking and skits. You can turn it off in **Search YouTube** or from the player while streaming.
 
-**Download all** queues the current YouTube search results or the available YouTube tracks in an imported playlist. It skips songs already saved or queued and runs two downloads at a time. For imported tracks without a YouTube video ID, use **Find on YouTube** to choose the recording first.
+**Download all** queues the current YouTube search results or the **Online only** songs in a playlist. It skips songs already downloaded or queued and runs two downloads at a time. For imported tracks without a YouTube video ID, use **Find on YouTube** to choose the recording first.
 
-Use **Delete download…** on a downloaded song in the Library or Downloads to permanently delete its local file after confirmation. The song stays in playlists as a YouTube entry that you can stream or download again.
+Right-click a downloaded song and choose **Delete download…** to delete its local file after confirmation. The song stays in your Library and playlists as **Online only**.
 
 ## Build and run
 

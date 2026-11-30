@@ -22,7 +22,7 @@ pub(super) fn confirm_delete_download(track_id: TrackId) {
     .flatten();
     let Some((ui, download)) = target else { return };
     let message = format!(
-        "Permanently delete the local file for “{}”?\n\n{}\n\nPlaylist entries will remain available online.",
+        "Permanently delete the local file for “{}”?\n\n{}\n\nThe song will stay available online in your library and playlists.",
         download.title, download.path.display(),
     );
     let choice = rfd::MessageDialog::new()
@@ -41,7 +41,6 @@ impl App {
     fn delete_download(&mut self, download: &Download) {
         match self.lib.delete_download(download, &self.download_dir) {
             Ok(true) => {
-                self.queue.remove(download.track_id);
                 if self
                     .now
                     .as_ref()
@@ -49,16 +48,11 @@ impl App {
                 {
                     self.generation += 1;
                     self.audio.send(AudioCmd::Stop);
-                    self.now = None;
                     self.playing = false;
-                    self.ended = false;
+                    self.ended = true;
                     self.show_position(0);
                     if let Some(ui) = self.ui() {
-                        ui.set_now_title("".into());
-                        ui.set_now_artist("".into());
                         ui.set_is_playing(false);
-                        ui.set_duration_ms(0.0);
-                        ui.set_duration_text("0:00".into());
                     }
                 }
                 self.jobs.retain(|job| job.video_id != download.video_id);

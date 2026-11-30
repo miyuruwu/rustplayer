@@ -2,12 +2,16 @@ import { Button, CheckBox, LineEdit, ListView } from "std-widgets.slint";
 
 export struct TrackRow {
     id: int,
+    position: int,
     title: string,
     artist: string,
     duration: string,
     liked: bool,
     playing: bool,
     downloaded: bool,
+    downloading: bool,
+    online: bool,
+    video_id: string,
 }
 
 export struct SearchRow {
@@ -15,7 +19,9 @@ export struct SearchRow {
     title: string,
     channel: string,
     duration: string,
-    saved: bool,
+    track_id: int,
+    deletable: bool,
+    local: bool,
     downloading: bool,
 }
 
@@ -26,20 +32,12 @@ export struct JobRow {
     percent: float,
     failed: bool,
     finished: bool,
-    deletable: bool,
+    track_id: int,
 }
 
 export struct PlaylistRow {
     id: int,
     name: string,
-}
-
-export struct MissingTrackRow {
-    position: int,
-    title: string,
-    artist: string,
-    video-id: string,
-    downloading: bool,
 }
 
 // ---------------------------------------------------------------- widgets --
@@ -127,72 +125,80 @@ component Bar inherits Rectangle {
     }
 }
 
-component TrackItem inherits Rectangle {
-    in property <TrackRow> item;
+component SongItem inherits Rectangle {
+    in property <string> title;
+    in property <string> artist;
+    in property <string> detail;
+    in property <string> status;
+    in property <string> action-text;
+    in property <bool> playable: true;
+    in property <bool> playing;
     callback play();
-    callback like();
-    callback add();
-    callback remove();
-    callback delete-download();
-    in property <bool> can-remove;
+    callback action();
     height: 48px;
     border-radius: 6px;
-    background: row_ta.has-hover ? #232733 : root.item.playing ? #1a2a21 : transparent;
+    background: row_ta.has-hover ? #232733 : root.playing ? #1a2a21 : transparent;
+    border-width: row-focus.has-focus ? 1px : 0px;
+    border-color: #8b93a1;
+    forward-focus: row-focus;
+    accessible-role: button;
+    accessible-label: root.title;
+    accessible-enabled: root.playable;
+    accessible-action-default => { if root.playable { root.play(); } }
+    row-focus := FocusScope {
+        width: 0px;
+        enabled: root.playable;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.play();
+                return accept;
+            }
+            return reject;
+        }
+    }
     row_ta := TouchArea {
-        clicked => { root.play(); }
+        mouse-cursor: root.playable ? pointer : default;
+        clicked => { if root.playable { root.play(); } }
     }
     HorizontalLayout {
         padding-left: 14px;
-        padding-right: 10px;
-        spacing: 10px;
-        Button {
-            text: "Play";
-            clicked => { root.play(); }
-        }
+        padding-right: 14px;
+        spacing: 12px;
         VerticalLayout {
             alignment: center;
             horizontal-stretch: 1;
             Text {
-                text: root.item.title;
-                color: root.item.playing ? #1db954 : #f1f3f5;
+                text: root.title;
+                color: root.playing ? #1db954 : #f1f3f5;
                 font-size: 14px;
                 overflow: elide;
             }
-            Text {
-                text: root.item.artist;
+            if root.artist != "": Text {
+                text: root.artist;
                 color: #8b93a1;
                 font-size: 12px;
                 overflow: elide;
             }
         }
-        Text {
-            text: root.item.duration;
+        if root.detail != "": Text {
+            text: root.detail;
             color: #8b93a1;
             font-size: 12px;
             vertical-alignment: center;
         }
-        Pill {
-            text: root.item.liked ? "Liked" : "Like";
-            highlighted: root.item.liked;
-            y: (parent.height - self.height) / 2;
-            clicked => { root.like(); }
+        if root.status != "": Text {
+            text: root.status;
+            color: root.playable ? #9cbed3 : #8b93a1;
+            font-size: 12px;
+            vertical-alignment: center;
         }
-        if !root.can-remove: Pill {
-            text: "+ Playlist";
-            y: (parent.height - self.height) / 2;
-            clicked => { root.add(); }
-        }
-        if root.can-remove: Pill {
-            text: "Remove";
-            danger: true;
-            y: (parent.height - self.height) / 2;
-            clicked => { root.remove(); }
-        }
-        if root.item.downloaded: Button {
-            text: "Delete download…";
-            clicked => { root.delete-download(); }
+        if root.action-text != "": Button {
+            text: root.action-text;
+            accessible-label: root.action-text + " – " + root.title;
+            clicked => { root.action(); }
         }
     }
+    @children
 }
 
 // -------------------------------------------------------------- main window --
@@ -225,7 +231,6 @@ export component AppWindow inherits Window {
     in property <[JobRow]> jobs;
     in property <[PlaylistRow]> playlists;
     in property <[PlaylistRow]> menu-playlists;
-    in property <[MissingTrackRow]> missing-tracks;
 
     in property <string> now-title;
     in property <string> now-artist;
@@ -243,6 +248,7 @@ export component AppWindow inherits Window {
     in-out property <int> menu-track: -1;
 
     callback play-track(int);
+    callback play-saved-track(int);
     callback toggle-play();
     callback next();
     callback prev();
@@ -254,17 +260,18 @@ export component AppWindow inherits Window {
     callback add-to-playlist(int, int);
     callback choose-playlist(int);
     callback remove-from-playlist(int);
+    callback remove-playlist-entry(int, int);
     callback delete-download(int);
-    callback delete-download-job(string);
     callback navigate(int);
     callback open-playlist(int);
     callback create-playlist(string);
     callback delete-playlist(int);
     callback filter-changed(string);
     callback search-youtube(string);
-    callback download(string);
+    callback download-track(string, string);
     callback download-all();
-    callback play-youtube(string, string, string);
+    callback play-youtube(string);
+    callback save-youtube-track(string);
     callback skip-non-music-changed(bool);
     callback cancel-job(string);
     callback clear-finished();
@@ -273,7 +280,6 @@ export component AppWindow inherits Window {
     callback update-ytdlp();
     callback import-youtube-playlist(string);
     callback import-playlist-file();
-    callback download-imported(string, string);
     callback find-imported-song(string, string);
     callback attach-playlist-file(int);
 
@@ -386,7 +392,7 @@ export component AppWindow inherits Window {
                         text: "Update yt-dlp";
                         clicked => { root.update-ytdlp(); }
                     }
-                    if root.view == 2 || (root.view == 4 && root.missing-tracks.length > 0): Button {
+                    if root.view == 2 || (root.view == 4 && root.can-download-playlist): Button {
                         text: "Download all";
                         enabled: root.view == 2 ? root.can-download-results && !root.searching : root.can-download-playlist;
                         clicked => { root.download-all(); }
@@ -425,67 +431,63 @@ export component AppWindow inherits Window {
                         text: "Looking for music in your folders…";
                         color: #c7cdd7;
                     }
-                    if root.tracks.length == 0 && !(root.view == 0 && root.scanning)
-                        && !(root.view == 4 && root.missing-tracks.length > 0): Text {
+                    if root.tracks.length == 0 && !(root.view == 0 && root.scanning): Text {
                         text: root.view == 0 ? (root.library-filter != "" ? "No songs match your filter."
                               : "Choose Add music folder to find songs on this computer. Your files stay where they are.")
                             : root.view == 1 ? "Songs you like will show up here."
-                            : "This playlist is empty. Use \"+ Playlist\" on a song to add it.";
+                            : "This playlist is empty. Right-click a song and choose Add to playlist.";
                         color: #c7cdd7;
                         wrap: word-wrap;
                     }
-                    if root.tracks.length > 0 || root.view != 4 || root.missing-tracks.length == 0: ListView {
+                    ListView {
                         vertical-stretch: 1;
-                        for t[i] in root.tracks: TrackItem {
-                            item: t;
-                            can-remove: root.view == 4;
+                        for t[i] in root.tracks: song := SongItem {
+                            title: t.title;
+                            artist: t.artist;
+                            detail: t.duration;
+                            status: t.id < 0 ? "Unavailable"
+                                : t.online ? (t.downloading ? "Online only · Queued" : "Online only") : "";
+                            playable: t.id >= 0;
+                            playing: t.playing;
+                            action-text: t.id < 0 ? "Remove from playlist" : "";
+                            action => { root.remove-playlist-entry(root.selected-playlist, t.position); }
                             play => { root.play-track(i); }
-                            like => { root.toggle-like(t.id); }
-                            add => { root.choose-playlist(t.id); }
-                            remove => { root.remove-from-playlist(t.id); }
-                            delete-download => { root.delete-download(t.id); }
-                        }
-                    }
-                    if root.view == 4 && root.missing-tracks.length > 0: VerticalLayout {
-                        spacing: 8px;
-                        Text {
-                            text: "Missing from your music library (" + root.missing-tracks.length + ")";
-                            color: #f0c36d;
-                        }
-                        Text {
-                            text: "Songs are matched when you add music to your library. Use only audio you have permission to download.";
-                            color: #aab0bc;
-                            wrap: word-wrap;
-                        }
-                        ListView {
-                            vertical-stretch: 1;
-                            min-height: 86px;
-                            for song in root.missing-tracks: HorizontalLayout {
-                                height: 44px;
-                                spacing: 8px;
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    alignment: center;
-                                    Text { text: song.title; color: #f1f3f5; overflow: elide; }
-                                    if song.artist != "": Text { text: song.artist; color: #aab0bc; overflow: elide; }
-                                }
-                                Button {
-                                    text: "Choose audio file…";
-                                    clicked => { root.attach-playlist-file(song.position); }
-                                }
-                                if song.video-id != "": Button {
-                                    text: "Play online";
-                                    clicked => { root.play-youtube(song.video-id, song.title, song.artist); }
-                                }
-                                Button {
-                                    text: song.video-id == "" ? "Find on YouTube" : song.downloading ? "Queued" : "Download";
-                                    enabled: !song.downloading;
-                                    clicked => {
-                                        if (song.video-id == "") {
-                                            root.find-imported-song(song.title, song.artist);
-                                        } else {
-                                            root.download-imported(song.video-id, song.title);
+                            ContextMenuArea {
+                                Menu {
+                                    if t.id >= 0: MenuItem {
+                                        title: t.liked ? "Unlike" : "Like";
+                                        activated => { root.toggle-like(t.id); }
+                                    }
+                                    if t.id >= 0: MenuItem {
+                                        title: "Add to playlist…";
+                                        activated => { root.choose-playlist(t.id); }
+                                    }
+                                    if t.online: MenuItem {
+                                        title: "Download";
+                                        enabled: !t.downloading;
+                                        activated => { root.download-track(t.video_id, t.title); }
+                                    }
+                                    if t.position >= 0 && (t.id < 0 || t.online): MenuItem {
+                                        title: "Choose audio file…";
+                                        activated => { root.attach-playlist-file(t.position); }
+                                    }
+                                    if t.id < 0: MenuItem {
+                                        title: "Find on YouTube";
+                                        activated => { root.find-imported-song(t.title, t.artist); }
+                                    }
+                                    if root.view == 4: MenuItem {
+                                        title: "Remove from playlist";
+                                        activated => {
+                                            if (t.id >= 0) {
+                                                root.remove-from-playlist(t.id);
+                                            } else {
+                                                song.action();
+                                            }
                                         }
+                                    }
+                                    if t.downloaded: MenuItem {
+                                        title: "Delete download…";
+                                        activated => { root.delete-download(t.id); }
                                     }
                                 }
                             }
@@ -566,46 +568,35 @@ export component AppWindow inherits Window {
                     }
                     ListView {
                         vertical-stretch: 1;
-                        for r in root.results: Rectangle {
-                            height: 56px;
-                            border-radius: 6px;
-                            background: r_ta.has-hover ? #232733 : transparent;
-                            r_ta := TouchArea { }
-                            HorizontalLayout {
-                                padding-left: 14px;
-                                padding-right: 10px;
-                                spacing: 10px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 1;
-                                    Text {
-                                        text: r.title;
-                                        color: #f1f3f5;
-                                        overflow: elide;
+                        for r in root.results: SongItem {
+                            title: r.title;
+                            artist: r.channel;
+                            detail: r.duration;
+                            status: r.local ? "Downloaded" : r.downloading ? "Queued"
+                                : r.track_id >= 0 ? "In library · Online only" : "";
+                            play => {
+                                if (r.track_id >= 0) {
+                                    root.play-saved-track(r.track_id);
+                                } else {
+                                    root.play-youtube(r.video_id);
+                                }
+                            }
+                            ContextMenuArea {
+                                enabled: !r.local || r.deletable;
+                                Menu {
+                                    if r.track_id < 0: MenuItem {
+                                        title: "Add to library";
+                                        activated => { root.save-youtube-track(r.video_id); }
                                     }
-                                    Text {
-                                        text: r.channel;
-                                        color: #8b93a1;
-                                        font-size: 12px;
-                                        overflow: elide;
+                                    if !r.local: MenuItem {
+                                        title: "Download";
+                                        enabled: !r.downloading;
+                                        activated => { root.download-track(r.video_id, r.title); }
                                     }
-                                }
-                                Text {
-                                    text: r.duration;
-                                    color: #8b93a1;
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                }
-                                Button {
-                                    text: "Play online";
-                                    clicked => { root.play-youtube(r.video_id, r.title, r.channel); }
-                                }
-                                Pill {
-                                    text: r.saved ? "In library" : r.downloading ? "Queued" : "Download";
-                                    highlighted: !r.saved && !r.downloading;
-                                    enabled: !r.saved && !r.downloading;
-                                    y: (parent.height - self.height) / 2;
-                                    clicked => { root.download(r.video_id); }
+                                    if r.deletable: MenuItem {
+                                        title: "Delete download…";
+                                        activated => { root.delete-download(r.track_id); }
+                                    }
                                 }
                             }
                         }
@@ -624,7 +615,15 @@ export component AppWindow inherits Window {
                         for j in root.jobs: Rectangle {
                             height: 64px;
                             border-radius: 6px;
-                            background: #1a1d25;
+                            background: job-click.has-hover ? #232733 : #1a1d25;
+                            job-click := TouchArea {
+                                mouse-cursor: j.track_id >= 0 ? pointer : default;
+                                clicked => {
+                                    if (j.track_id >= 0) {
+                                        root.play-saved-track(j.track_id);
+                                    }
+                                }
+                            }
                             HorizontalLayout {
                                 padding: 12px;
                                 spacing: 12px;
@@ -655,15 +654,18 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
-                                if !j.finished: Pill {
-                                    text: "Cancel";
-                                    danger: true;
-                                    y: (parent.height - self.height) / 2;
-                                    clicked => { root.cancel-job(j.video_id); }
-                                }
-                                if j.deletable: Button {
-                                    text: "Delete download…";
-                                    clicked => { root.delete-download-job(j.video_id); }
+                            }
+                            ContextMenuArea {
+                                enabled: !j.finished || j.track_id >= 0;
+                                Menu {
+                                    if !j.finished: MenuItem {
+                                        title: "Cancel download";
+                                        activated => { root.cancel-job(j.video_id); }
+                                    }
+                                    if j.track_id >= 0: MenuItem {
+                                        title: "Delete download…";
+                                        activated => { root.delete-download(j.track_id); }
+                                    }
                                 }
                             }
                         }
@@ -729,7 +731,6 @@ export component AppWindow inherits Window {
                         }
                         Pill {
                             text: "Next";
-                            enabled: !root.playing-online;
                             clicked => { root.next(); }
                         }
                         Pill {

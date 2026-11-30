@@ -2,10 +2,10 @@ use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use player_core::TrackId;
+use player_core::{is_youtube_video_id, TrackId};
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 
-use crate::{Library, Result};
+use crate::{online_key, Library, NewTrack, Result};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Download {
@@ -16,10 +16,50 @@ pub struct Download {
 }
 
 impl Library {
+    /// Recover IDs for download files indexed by a library scan.
+    pub fn restore_download_video_ids(&self, folder: &Path) -> Result<()> {
+        let mut query = self
+            .conn
+            .prepare("SELECT id, path FROM tracks WHERE video_id IS NULL ORDER BY id")?;
+        let rows = query.query_map([], |row| {
+            Ok((row.get::<_, TrackId>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let tracks = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, path) in tracks {
+            let file = Path::new(&path);
+            let Some(video_id) = file
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.strip_suffix(']'))
+                .and_then(|stem| stem.rsplit_once(" ["))
+                .map(|(_, id)| id)
+                .filter(|id| is_youtube_video_id(id))
+            else {
+                continue;
+            };
+            if !in_download_folder(file, folder)
+                || !std::fs::symlink_metadata(file).is_ok_and(|meta| meta.file_type().is_file())
+                || self.download_track_id(video_id)?.is_some()
+            {
+                continue;
+            }
+            let Some(track) = self.get_track(id)? else { continue };
+            self.upsert_track(&NewTrack {
+                path: file.to_path_buf(),
+                title: track.title,
+                artist: track.artist,
+                album: track.album,
+                duration_ms: track.duration_ms,
+                video_id: Some(video_id.to_owned()),
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn downloaded_track_ids(&self, folder: &Path) -> Result<HashSet<TrackId>> {
         let mut query = self
             .conn
-            .prepare("SELECT id, path FROM tracks WHERE video_id IS NOT NULL")?;
+            .prepare("SELECT id, path FROM tracks WHERE video_id IS NOT NULL AND path <> 'youtube:' || video_id")?;
         let rows = query.query_map([], |row| {
             Ok((row.get::<_, TrackId>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -37,7 +77,7 @@ impl Library {
         Ok(self
             .conn
             .query_row(
-                "SELECT id FROM tracks WHERE video_id = ?1",
+                "SELECT id FROM tracks WHERE video_id = ?1 AND path <> 'youtube:' || video_id",
                 [video_id],
                 |row| row.get(0),
             )
@@ -48,7 +88,8 @@ impl Library {
         let download = self
             .conn
             .query_row(
-                "SELECT video_id, title, path FROM tracks WHERE id = ?1 AND video_id IS NOT NULL",
+                "SELECT video_id, title, path FROM tracks
+                 WHERE id = ?1 AND video_id IS NOT NULL AND path <> 'youtube:' || video_id",
                 [id],
                 |row| {
                     Ok(Download {
@@ -63,7 +104,7 @@ impl Library {
         Ok(download.filter(|item| in_download_folder(&item.path, folder)))
     }
 
-    /// Remove the confirmed file and keep its YouTube entry in any playlists.
+    /// Remove the confirmed file and retain the track as an online source.
     pub fn delete_download(&self, confirmed: &Download, folder: &Path) -> Result<bool> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let Some(current) = self.download_for_track(confirmed.track_id, folder)? else {
@@ -73,19 +114,9 @@ impl Library {
             return Ok(false);
         }
         tx.execute(
-            "UPDATE imported_playlist_items SET video_id = COALESCE(video_id, ?2) WHERE track_id = ?1",
-            params![current.track_id, current.video_id],
+            "UPDATE tracks SET path = ?2 WHERE id = ?1",
+            params![current.track_id, online_key(&current.video_id)],
         )?;
-        tx.execute(
-            "INSERT INTO imported_playlist_items (playlist_id, position, title, artist, album, video_id)
-             SELECT p.playlist_id, p.position, t.title, t.artist, t.album, t.video_id
-             FROM playlist_tracks p JOIN tracks t ON t.id = p.track_id
-             WHERE p.track_id = ?1 AND NOT EXISTS (
-                 SELECT 1 FROM imported_playlist_items i WHERE i.playlist_id = p.playlist_id AND i.track_id = p.track_id
-             )",
-            [current.track_id],
-        )?;
-        self.remove_track(current.track_id)?;
 
         // Reject links and directories. Treat a file already removed outside the app as gone.
         match std::fs::symlink_metadata(&current.path) {
@@ -112,14 +143,90 @@ impl Library {
 }
 
 fn in_download_folder(path: &Path, folder: &Path) -> bool {
-    path.parent() == Some(folder) && crate::is_audio(path)
+    crate::is_audio(path)
+        && path.parent().is_some_and(|parent| {
+            parent == folder
+                || matches!(
+                    (std::fs::canonicalize(parent), std::fs::canonicalize(folder)),
+                    (Ok(parent), Ok(folder)) if parent == folder
+                )
+        })
 }
 
 #[cfg(test)]
 mod tests {
+    use player_core::{ImportedPlaylist, ImportedTrack};
+
     use crate::NewTrack;
 
     use super::*;
+
+    #[test]
+    fn restores_a_scanned_download_before_importing_a_playlist() {
+        let folder = std::env::temp_dir().join(format!("rustplayer-restore-{}", std::process::id()));
+        let download_dir = folder.join("RustPlayer");
+        std::fs::create_dir_all(&download_dir).unwrap();
+        let video_id = "abc_def-123";
+        let downloaded = download_dir.join(format!("Downloaded song [{video_id}].mp3"));
+        let local = folder.join("Local song [dQw4w9WgXcQ].mp3");
+        std::fs::write(&downloaded, b"fixture").unwrap();
+        std::fs::write(&local, b"fixture").unwrap();
+
+        let lib = Library::open_in_memory().unwrap();
+        lib.scan_dir(&folder).unwrap();
+        assert_eq!(lib.download_track_id(video_id).unwrap(), None);
+        lib.restore_download_video_ids(&download_dir).unwrap();
+        lib.restore_download_video_ids(&download_dir).unwrap();
+        let track_id = lib.download_track_id(video_id).unwrap().unwrap();
+        assert_eq!(lib.download_track_id("dQw4w9WgXcQ").unwrap(), None);
+
+        let playlist = ImportedPlaylist {
+            name: "YouTube playlist".into(),
+            tracks: vec![ImportedTrack {
+                title: String::new(),
+                artist: String::new(),
+                album: String::new(),
+                video_id: Some(video_id.into()),
+            }],
+        };
+        let ids = lib.import_playlists(&[playlist.clone(), playlist]).unwrap();
+        for &id in &ids {
+            assert!(lib.resolve_playlist_import(id).unwrap().is_empty());
+            assert_eq!(lib.playlist_tracks(id).unwrap()[0].id, track_id);
+        }
+        assert!(lib
+            .downloaded_track_ids(&download_dir)
+            .unwrap()
+            .contains(&track_id));
+        let target = lib
+            .download_for_track(track_id, &download_dir)
+            .unwrap()
+            .unwrap();
+        assert!(lib.delete_download(&target, &download_dir).unwrap());
+        assert!(lib.playlist_tracks(ids[0]).unwrap()[0].path.is_none());
+        lib.remove_from_playlist(ids[0], track_id).unwrap();
+        assert!(lib.resolve_playlist_import(ids[0]).unwrap().is_empty());
+        assert!(lib.playlist_tracks(ids[1]).unwrap()[0].path.is_none());
+
+        std::fs::write(&downloaded, b"fixture").unwrap();
+        let redownloaded = lib
+            .upsert_track(&NewTrack {
+                path: downloaded.clone(),
+                video_id: Some(video_id.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(redownloaded, track_id);
+        assert!(lib.resolve_playlist_import(ids[0]).unwrap().is_empty());
+        assert!(lib.playlist_tracks(ids[0]).unwrap().is_empty());
+        assert!(lib.resolve_playlist_import(ids[1]).unwrap().is_empty());
+        assert_eq!(lib.playlist_tracks(ids[1]).unwrap()[0].id, redownloaded);
+
+        std::fs::remove_file(downloaded).unwrap();
+        std::fs::remove_file(local).unwrap();
+        std::fs::remove_dir(download_dir).unwrap();
+        std::fs::remove_dir(folder).unwrap();
+    }
 
     #[test]
     fn deletes_only_the_confirmed_download_and_keeps_its_place_in_the_playlist() {
@@ -156,6 +263,7 @@ mod tests {
         let playlist = lib.create_playlist("Test playlist").unwrap();
         lib.add_to_playlist(playlist, downloaded_id).unwrap();
         lib.add_to_playlist(playlist, local_id).unwrap();
+        lib.set_liked(downloaded_id, true).unwrap();
 
         assert!(lib.download_for_track(local_id, &folder).unwrap().is_none());
         assert!(lib
@@ -173,15 +281,14 @@ mod tests {
         assert!(lib.delete_download(&target, &folder).unwrap());
         assert!(!downloaded.exists());
         assert!(local.exists());
-        assert!(!lib.has_video_id(&target.video_id).unwrap());
-        let missing = lib.resolve_playlist_import(playlist).unwrap();
-        assert_eq!(missing[0].0, 0);
-        assert_eq!(
-            missing[0].1.video_id.as_deref(),
-            Some(target.video_id.as_str())
-        );
+        assert_eq!(lib.download_track_id(&target.video_id).unwrap(), None);
+        let online = &lib.playlist_tracks(playlist).unwrap()[0];
+        assert_eq!(online.id, downloaded_id);
+        assert_eq!(online.video_id.as_deref(), Some(target.video_id.as_str()));
+        assert!(online.path.is_none() && online.liked);
 
         let redownloaded = lib.upsert_track(&download).unwrap();
+        assert_eq!(redownloaded, downloaded_id);
         assert!(lib.resolve_playlist_import(playlist).unwrap().is_empty());
         let tracks = lib.playlist_tracks(playlist).unwrap();
         assert_eq!(

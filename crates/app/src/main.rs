@@ -13,9 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use player_audio::{AudioCmd, AudioEngine, AudioEvent};
 use player_core::queue::Queue;
-use player_core::{format_duration, ImportedPlaylist, ImportedTrack, JobState, RepeatMode, SearchResult, Track};
+use player_core::{format_duration, ImportedPlaylist, JobState, RepeatMode, SearchResult, Track};
 use player_downloader::{AudioFormat, DownloadError, Tools};
-use player_library::Library;
+use player_library::{Library, PlaylistEntry};
 use slint::{ComponentHandle, ModelRc, VecModel};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -190,7 +190,7 @@ struct App {
     view: i32,
     filter: String,
     selected_playlist: Option<i64>,
-    displayed: Vec<Track>,
+    displayed: Vec<PlaylistEntry>,
 
     now: Option<Track>,
     online: Option<OnlinePlayback>,
@@ -204,7 +204,6 @@ struct App {
     jobs: Vec<Job>,
     queued_downloads: VecDeque<String>,
     active_downloads: HashMap<String, watch::Sender<bool>>,
-    missing_playlist_tracks: Vec<(i64, ImportedTrack)>,
 }
 
 impl App {
@@ -252,13 +251,10 @@ impl App {
 
     fn refresh_tracks(&mut self) {
         let loaded = match self.view {
-            0 if self.filter.trim().is_empty() => self.lib.all_tracks(),
-            0 => self.lib.search(self.filter.trim()),
-            1 => self.lib.liked_tracks(),
-            4 => match self.selected_playlist {
-                Some(id) => self.load_playlist_tracks(id),
-                None => Ok(Vec::new()),
-            },
+            0 if self.filter.trim().is_empty() => self.lib.all_tracks().map(Self::library_entries),
+            0 => self.lib.search(self.filter.trim()).map(Self::library_entries),
+            1 => self.lib.liked_tracks().map(Self::library_entries),
+            4 => self.selected_playlist.map_or(Ok(Vec::new()), |id| self.lib.playlist_entries(id)),
             _ => return,
         };
         match loaded {
@@ -270,49 +266,52 @@ impl App {
         }
     }
 
-    fn load_playlist_tracks(&mut self, id: i64) -> player_library::Result<Vec<Track>> {
-        self.missing_playlist_tracks = self.lib.resolve_playlist_import(id)?;
-        self.push_missing_tracks();
-        self.lib.playlist_tracks(id)
-    }
-
-    fn push_missing_tracks(&self) {
-        if let Some(ui) = self.ui() {
-            let rows = self.missing_playlist_tracks.iter().map(|(position, track)| {
-                let video_id = track.video_id.as_deref().unwrap_or_default();
-                let title = if track.title.trim().is_empty() {
-                    format!("YouTube video {video_id}")
-                } else {
-                    track.title.clone()
-                };
-                MissingTrackRow {
-                    position: *position as i32, title: title.into(),
-                    artist: track.artist.as_str().into(), video_id: video_id.into(),
-                    downloading: self.download_pending(video_id),
-                }
-            }).collect::<Vec<_>>();
-            ui.set_can_download_playlist(rows.iter().any(|row| !row.video_id.is_empty() && !row.downloading));
-            ui.set_missing_tracks(ModelRc::new(VecModel::from(rows)));
-        }
+    fn library_entries(tracks: Vec<Track>) -> Vec<PlaylistEntry> {
+        tracks.into_iter().map(|track| PlaylistEntry::Track {
+            track,
+            import_position: None,
+        }).collect()
     }
 
     fn push_tracks(&self) {
         let Some(ui) = self.ui() else { return };
-        let now_id = self.now.as_ref().map(|t| t.id);
+        let now_id = self.now.as_ref().map(|t| t.id)
+            .or_else(|| self.online.as_ref().and_then(|online| online.track_id));
         let downloaded = self.lib.downloaded_track_ids(&self.download_dir).unwrap_or_default();
         let rows: Vec<TrackRow> = self
             .displayed
             .iter()
-            .map(|t| TrackRow {
-                id: t.id as i32,
-                title: t.title.clone().into(),
-                artist: t.display_artist().into(),
-                duration: format_duration(t.duration_ms).into(),
-                liked: t.liked,
-                playing: Some(t.id) == now_id,
-                downloaded: downloaded.contains(&t.id),
+            .map(|entry| match entry {
+                PlaylistEntry::Track { track, import_position } => {
+                    let video_id = track.video_id.as_deref().unwrap_or_default();
+                    TrackRow {
+                        id: track.id as i32,
+                        position: import_position.map_or(-1, |position| position as i32),
+                        title: track.title.clone().into(),
+                        artist: track.display_artist().into(),
+                        duration: if track.duration_ms > 0 {
+                            format_duration(track.duration_ms).into()
+                        } else {
+                            "".into()
+                        },
+                        liked: track.liked,
+                        playing: Some(track.id) == now_id,
+                        downloaded: downloaded.contains(&track.id),
+                        downloading: self.download_pending(video_id),
+                        online: track.path.is_none(),
+                        video_id: video_id.into(),
+                    }
+                }
+                PlaylistEntry::Unavailable { position, title, artist } => TrackRow {
+                    id: -1,
+                    position: *position as i32,
+                    title: title.as_str().into(),
+                    artist: artist.as_str().into(),
+                    ..Default::default()
+                },
             })
             .collect();
+        ui.set_can_download_playlist(rows.iter().any(|row| row.online && !row.downloading));
         ui.set_tracks(ModelRc::new(VecModel::from(rows)));
     }
 
@@ -330,19 +329,30 @@ impl App {
 
     fn push_results(&self) {
         let Some(ui) = self.ui() else { return };
+        let downloaded = self.lib.downloaded_track_ids(&self.download_dir).unwrap_or_default();
         let rows: Vec<SearchRow> = self
             .results
             .iter()
-            .map(|r| SearchRow {
-                video_id: r.video_id.clone().into(),
-                title: r.title.clone().into(),
-                channel: r.channel.clone().into(),
-                duration: r.duration_secs.map(|s| format_duration(s * 1000)).unwrap_or_default().into(),
-                saved: self.lib.has_video_id(&r.video_id).unwrap_or(false),
-                downloading: self.download_pending(&r.video_id),
+            .map(|r| {
+                let track = self.lib.youtube_track(&r.video_id).ok().flatten();
+                let track_id = track.as_ref().map(|track| track.id);
+                SearchRow {
+                    video_id: r.video_id.clone().into(),
+                    title: r.title.clone().into(),
+                    channel: r.channel.clone().into(),
+                    duration: r
+                        .duration_secs
+                        .map(|s| format_duration(s * 1000))
+                        .unwrap_or_default()
+                        .into(),
+                    track_id: track_id.map_or(-1, |id| id as i32),
+                    deletable: track_id.is_some_and(|id| downloaded.contains(&id)),
+                    local: track.is_some_and(|track| track.path.is_some()),
+                    downloading: self.download_pending(&r.video_id),
+                }
             })
             .collect();
-        ui.set_can_download_results(rows.iter().any(|row| !row.saved && !row.downloading));
+        ui.set_can_download_results(rows.iter().any(|row| !row.local && !row.downloading));
         ui.set_results(ModelRc::new(VecModel::from(rows)));
     }
 
@@ -365,8 +375,15 @@ impl App {
                 },
                 failed: matches!(j.state, JobState::Failed { .. }),
                 finished: j.state.is_finished(),
-                deletable: matches!(j.state, JobState::Done { .. }) && self.lib.download_track_id(&j.video_id)
-                    .ok().flatten().is_some_and(|id| downloaded.contains(&id)),
+                track_id: if matches!(j.state, JobState::Done { .. }) {
+                    self.lib.download_track_id(&j.video_id)
+                        .ok()
+                        .flatten()
+                        .filter(|id| downloaded.contains(id))
+                        .map_or(-1, |id| id as i32)
+                } else {
+                    -1
+                },
             })
             .collect();
         ui.set_has_finished_jobs(self.jobs.iter().any(|j| j.state.is_finished()));
@@ -376,29 +393,42 @@ impl App {
     // ---- playback --------------------------------------------------------
 
     fn play_index(&mut self, idx: usize) {
-        if idx >= self.displayed.len() {
-            return;
-        }
-        let ids = self.displayed.iter().map(|t| t.id).collect();
-        self.queue.set(ids, idx);
+        let Some(track) = self.displayed.get(idx).and_then(PlaylistEntry::track) else { return };
+        let ids: Vec<_> = self.displayed.iter().filter_map(PlaylistEntry::track).map(|t| t.id).collect();
+        let start = ids.iter().position(|id| *id == track.id).expect("selected track is in the queue");
+        self.queue.set(ids, start);
+        self.play_current();
+    }
+
+    fn play_saved_track(&mut self, track_id: i64) {
+        self.queue.set(vec![track_id], 0);
         self.play_current();
     }
 
     fn play_current(&mut self) {
         let Some(id) = self.queue.current() else { return };
-        let track = self
-            .displayed
-            .iter()
-            .find(|t| t.id == id)
-            .cloned()
-            .or_else(|| self.lib.get_track(id).ok().flatten());
-        let Some(track) = track else { return };
+        let Ok(Some(track)) = self.lib.get_track(id) else {
+            self.banner("This song is no longer in the library.");
+            return;
+        };
+        if let Some(video_id) = track.video_id.as_ref().filter(|_| {
+            track.path.as_ref().is_none_or(|path| !path.is_file())
+        }) {
+            self.request_online(SearchResult {
+                video_id: video_id.clone(),
+                title: track.title,
+                channel: track.artist,
+                duration_secs: (track.duration_ms > 0).then_some(track.duration_ms / 1000),
+            }, Some(id), 0, true);
+            return;
+        }
+        let Some(path) = track.path.clone() else { return };
 
         self.online = None;
         self.generation += 1;
         self.audio.send(AudioCmd::Load {
             generation: self.generation,
-            path: track.path.clone(),
+            path,
             paused: false,
         });
         self.playing = true;
@@ -421,14 +451,14 @@ impl App {
 
     fn toggle_play(&mut self) {
         if self.ended {
-            if let Some(online) = &self.online {
-                self.request_online(online.track.clone(), 0, true);
+            if let Some(online) = self.online.as_ref().filter(|online| online.track_id.is_none()) {
+                self.request_online(online.track.clone(), None, 0, true);
                 return;
             }
         }
         if self.now.is_none() && self.online.is_none() {
-            if !self.displayed.is_empty() {
-                self.play_index(0);
+            if let Some(index) = self.displayed.iter().position(|entry| entry.track().is_some()) {
+                self.play_index(index);
             }
             return;
         }
@@ -448,16 +478,13 @@ impl App {
     }
 
     fn next(&mut self) {
-        if self.online.is_some() {
-            return;
-        }
         if self.queue.next(false).is_some() {
             self.play_current();
         }
     }
 
     fn prev(&mut self) {
-        if self.online.is_some() {
+        if self.online.as_ref().is_some_and(|online| online.track_id.is_none()) {
             self.seek(0);
             return;
         }
@@ -513,14 +540,12 @@ impl App {
     }
 
     fn on_track_ended(&mut self) {
-        if let Some(online) = &self.online {
-            if self.queue.repeat() != RepeatMode::Off {
-                self.request_online(online.track.clone(), 0, true);
-            } else {
-                self.finish_online();
-            }
+        if let Some(online) = self.online.as_ref().filter(|online| online.track_id.is_none() && self.queue.repeat() != RepeatMode::Off) {
+            self.request_online(online.track.clone(), None, 0, true);
         } else if self.queue.next(true).is_some() {
             self.play_current();
+        } else if self.online.is_some() {
+            self.finish_online();
         } else {
             self.playing = false;
             self.ended = true;
@@ -646,11 +671,20 @@ impl App {
     }
 
     fn remove_from_playlist(&mut self, track: i64) {
-        if let Some(pl) = self.selected_playlist {
+        if let Some(pl) = self.selected_playlist.filter(|_| self.view == 4) {
             if let Err(e) = self.lib.remove_from_playlist(pl, track) {
                 self.banner(format!("Could not remove: {e}"));
             }
             self.refresh_tracks();
+        }
+    }
+
+    fn remove_playlist_entry(&mut self, playlist: i64, position: i64) {
+        if self.view == 4 && self.selected_playlist == Some(playlist) {
+            match self.lib.remove_playlist_entry(playlist, position) {
+                Ok(()) => self.refresh_tracks(),
+                Err(error) => self.banner(format!("Could not remove the song. {error}")),
+            }
         }
     }
 
@@ -666,6 +700,7 @@ impl App {
 
         let db = self.db_path.clone();
         let music_dir = self.music_dir.clone();
+        let download_dir = self.download_dir.clone();
         std::thread::spawn(move || {
             // Separate connection: scanning must not block the UI thread.
             let result = (|| -> player_library::Result<(usize, usize)> {
@@ -674,6 +709,8 @@ impl App {
                     std::fs::read_dir(&folder)?;
                     let count = lib.scan_dir(&folder)?;
                     lib.add_music_folder(&folder)?;
+                    lib.restore_download_video_ids(&download_dir)?;
+                    lib.resolve_playlist_imports()?;
                     return Ok((count, 0));
                 }
 
@@ -691,6 +728,8 @@ impl App {
                 if unavailable == 0 {
                     lib.prune_missing()?;
                 }
+                lib.restore_download_video_ids(&download_dir)?;
+                lib.resolve_playlist_imports()?;
                 Ok((count, unavailable))
             })()
             .map_err(|e| e.to_string());
@@ -712,11 +751,19 @@ impl App {
         let _ = self.net.send(NetCmd::Search(query.to_string()));
     }
 
-    fn start_download(&mut self, video_id: &str, title_hint: Option<&str>) {
-        let title = title_hint.or_else(|| {
-            self.results.iter().find(|r| r.video_id == video_id).map(|r| r.title.as_str())
-        }).unwrap_or(video_id).to_owned();
-        self.queue_downloads(std::iter::once((video_id.to_owned(), title)));
+    fn save_youtube_track(&self, video_id: &str) {
+        let Some(track) = self.results.iter().find(|result| result.video_id == video_id) else { return };
+        match self.lib.save_youtube_track(track) {
+            Ok(_) => {
+                self.push_results();
+                self.banner("Song added to your library.");
+            }
+            Err(error) => self.banner(format!("Could not add the song to your library. {error}")),
+        }
+    }
+
+    fn start_download(&mut self, video_id: &str, title: &str) {
+        self.queue_downloads(std::iter::once((video_id.to_owned(), title.to_owned())));
     }
 
     fn download_pending(&self, video_id: &str) -> bool {
@@ -726,11 +773,10 @@ impl App {
     fn download_all(&mut self) {
         let entries: Vec<_> = match self.view {
             2 => self.results.iter().map(|r| (r.video_id.clone(), r.title.clone())).collect(),
-            4 => self.missing_playlist_tracks.iter().filter_map(|(_, track)| {
-                let id = track.video_id.as_ref()?;
-                let title = if track.title.is_empty() { format!("YouTube video {id}") } else { track.title.clone() };
-                Some((id.clone(), title))
-            }).collect(),
+            4 => self.displayed.iter().filter_map(PlaylistEntry::track)
+                .filter(|track| track.path.is_none())
+                .filter_map(|track| Some((track.video_id.clone()?, track.title.clone())))
+                .collect(),
             _ => return,
         };
         self.queue_downloads(entries);
@@ -746,8 +792,8 @@ impl App {
             if !player_core::is_youtube_video_id(&video_id) || self.download_pending(&video_id) {
                 continue;
             }
-            match self.lib.has_video_id(&video_id) {
-                Ok(false) => {}
+            match self.lib.download_track_id(&video_id) {
+                Ok(None) => {}
                 _ => continue,
             }
             self.jobs.retain(|job| job.video_id != video_id);
@@ -758,7 +804,7 @@ impl App {
         self.pump_downloads();
         self.refresh_download_views();
         self.banner(match added {
-            0 => "All available songs are already saved or queued.".into(),
+            0 => "All available songs are already downloaded or queued.".into(),
             1 => "Queued 1 song. See Downloads for progress.".into(),
             count => format!("Queued {count} songs. See Downloads for progress."),
         });
@@ -790,8 +836,8 @@ impl App {
     fn refresh_download_views(&self) {
         self.push_results();
         self.push_jobs();
-        if self.view == 4 {
-            self.push_missing_tracks();
+        if matches!(self.view, 0 | 1 | 4) {
+            self.push_tracks();
         }
     }
 
@@ -867,6 +913,8 @@ impl App {
                         self.push_playlists();
                         if let Some(&id) = ids.first().filter(|_| self.view == 5) {
                             self.open_playlist(id);
+                        } else {
+                            self.refresh_tracks();
                         }
                         if ids.len() == 1 {
                             self.banner("Playlist imported. Find it under Playlists.");
@@ -893,7 +941,12 @@ impl App {
                         let mut meta = player_library::read_metadata(&path);
                         meta.video_id = Some(video_id.clone());
                         match self.lib.upsert_track(&meta) {
-                            Ok(_) => self.set_job_state(&video_id, JobState::Done { path }),
+                            Ok(_) => {
+                                self.set_job_state(&video_id, JobState::Done { path });
+                                if let Err(error) = self.lib.resolve_playlist_imports() {
+                                    warn!("could not match imported playlist tracks: {error}");
+                                }
+                            }
                             Err(e) => self.set_job_state(
                                 &video_id,
                                 JobState::Failed { reason: format!("saved, but indexing failed: {e}") },
@@ -903,10 +956,9 @@ impl App {
                     Err(e) => self.set_job_state(&video_id, JobState::Failed { reason: e.to_string() }),
                 }
                 self.pump_downloads();
-                self.refresh_download_views();
-                if matches!(self.view, 0 | 1 | 4) {
-                    self.refresh_tracks();
-                }
+                self.refresh_tracks();
+                self.push_results();
+                self.push_jobs();
             }
 
             Msg::ScanDone { result, announce } => {
@@ -923,8 +975,10 @@ impl App {
                     Ok(_) => {}
                     Err(e) => self.banner(format!("Could not scan your music: {e}")),
                 }
-                if matches!(self.view, 0 | 1 | 4) {
-                    self.refresh_tracks();
+                match self.view {
+                    2 => self.push_results(),
+                    3 => self.push_jobs(),
+                    _ => self.refresh_tracks(),
                 }
             }
 
@@ -1028,13 +1082,15 @@ fn run() -> Result<(), slint::PlatformError> {
         jobs: Vec::new(),
         queued_downloads: VecDeque::new(),
         active_downloads: HashMap::new(),
-        missing_playlist_tracks: Vec::new(),
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
 
     // ---- wire UI callbacks -------------------------------------------------
     ui.on_play_track(|i| {
         with_app(|a| a.play_index(i.max(0) as usize));
+    });
+    ui.on_play_saved_track(|track| {
+        with_app(|a| a.play_saved_track(track as i64));
     });
     ui.on_toggle_play(|| {
         with_app(|a| a.toggle_play());
@@ -1067,13 +1123,10 @@ fn run() -> Result<(), slint::PlatformError> {
     ui.on_remove_from_playlist(|track| {
         with_app(|a| a.remove_from_playlist(track as i64));
     });
-    ui.on_delete_download(|track| delete_download::confirm_delete_download(track as i64));
-    ui.on_delete_download_job(|video_id| {
-        let track = with_app(|app| app.lib.download_track_id(video_id.as_str())).and_then(Result::ok).flatten();
-        if let Some(track) = track {
-            delete_download::confirm_delete_download(track);
-        }
+    ui.on_remove_playlist_entry(|playlist, position| {
+        with_app(|a| a.remove_playlist_entry(playlist as i64, position as i64));
     });
+    ui.on_delete_download(|track| delete_download::confirm_delete_download(track as i64));
     ui.on_navigate(|view| {
         with_app(|a| a.set_view(view));
     });
@@ -1095,19 +1148,20 @@ fn run() -> Result<(), slint::PlatformError> {
     ui.on_search_youtube(|q| {
         with_app(|a| a.search_youtube(q.as_str()));
     });
-    ui.on_play_youtube(|id, title, artist| {
+    ui.on_play_youtube(|id| {
         with_app(|a| {
-            let track = a.results.iter().find(|result| result.video_id == id.as_str()).cloned()
-                .unwrap_or_else(|| SearchResult { video_id: id.to_string(), title: title.to_string(), channel: artist.to_string(), duration_secs: None });
-            a.request_online(track, 0, true);
+            if let Some(track) = a.results.iter().find(|result| result.video_id == id.as_str()).cloned() {
+                a.queue.set(Vec::new(), 0);
+                a.request_online(track, None, 0, true);
+            }
         });
     });
-    ui.on_skip_non_music_changed(|enabled| { with_app(|a| a.set_skip_non_music(enabled)); });
-    ui.on_download(|id| {
-        with_app(|a| a.start_download(id.as_str(), None));
+    ui.on_save_youtube_track(|id| {
+        with_app(|a| a.save_youtube_track(id.as_str()));
     });
-    ui.on_download_imported(|id, title| {
-        with_app(|a| a.start_download(id.as_str(), Some(title.as_str())));
+    ui.on_skip_non_music_changed(|enabled| { with_app(|a| a.set_skip_non_music(enabled)); });
+    ui.on_download_track(|id, title| {
+        with_app(|a| a.start_download(id.as_str(), title.as_str()));
     });
     ui.on_find_imported_song(|title, artist| {
         with_app(|a| {
@@ -1185,4 +1239,86 @@ fn run() -> Result<(), slint::PlatformError> {
     });
 
     ui.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use player_core::ImportedTrack;
+    use player_library::NewTrack;
+
+    #[test]
+    fn playlist_queue_advances_between_online_and_local_tracks() {
+        let lib = Library::open_in_memory().unwrap();
+        let local = lib.upsert_track(&NewTrack {
+            path: "local-fixture.mp3".into(),
+            title: "Local".into(),
+            artist: "Artist".into(),
+            ..Default::default()
+        }).unwrap();
+        let item = |title: &str, video_id: Option<&str>| ImportedTrack {
+            title: title.into(),
+            artist: "Artist".into(),
+            album: String::new(),
+            video_id: video_id.map(str::to_owned),
+        };
+        let playlist = lib.import_playlists(&[ImportedPlaylist {
+            name: "Mixed".into(),
+            tracks: vec![
+                item("First", Some("abc_def-123")),
+                item("Unavailable", None),
+                item("Local", None),
+                item("Last", Some("dQw4w9WgXcQ")),
+            ],
+        }]).unwrap()[0];
+        let first = lib.youtube_track("abc_def-123").unwrap().unwrap().id;
+        let last = lib.youtube_track("dQw4w9WgXcQ").unwrap().unwrap().id;
+        let (net, mut requests) = mpsc::unbounded_channel();
+        let mut app = App {
+            ui: slint::Weak::default(),
+            lib,
+            audio: AudioEngine::spawn(|_| {}),
+            net,
+            queue: Queue::new(1),
+            music_dir: PathBuf::new(),
+            download_dir: PathBuf::new(),
+            db_path: PathBuf::new(),
+            view: 4,
+            filter: String::new(),
+            selected_playlist: Some(playlist),
+            displayed: Vec::new(),
+            now: None,
+            online: None,
+            skip_non_music: true,
+            generation: 0,
+            playing: false,
+            ended: false,
+            position_ms: 0,
+            results: Vec::new(),
+            jobs: Vec::new(),
+            queued_downloads: VecDeque::new(),
+            active_downloads: HashMap::new(),
+        };
+        app.refresh_tracks();
+        app.play_index(0);
+        assert_eq!(app.queue.current(), Some(first));
+        assert!(matches!(requests.try_recv(), Ok(NetCmd::ResolveOnline { video_id, .. }) if video_id == "abc_def-123"));
+
+        app.on_track_ended();
+        assert_eq!(app.queue.current(), Some(local));
+        assert!(app.online.is_none());
+        app.on_track_ended();
+        assert_eq!(app.queue.current(), Some(last));
+        assert!(matches!(requests.try_recv(), Ok(NetCmd::ResolveOnline { video_id, .. }) if video_id == "dQw4w9WgXcQ"));
+
+        app.prev();
+        assert_eq!(app.queue.current(), Some(local));
+        app.next();
+        assert_eq!(app.queue.current(), Some(last));
+        app.on_track_ended();
+        assert!(app.ended);
+        app.queue.set_repeat(RepeatMode::All);
+        app.on_track_ended();
+        assert_eq!(app.queue.current(), Some(first));
+    }
 }
