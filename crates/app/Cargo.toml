@@ -18,6 +18,9 @@ player-downloader = { path = "../downloader" }
 # Software renderer + winit: no GPU context, which keeps RAM and startup low.
 slint = { version = "1.19", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "raw-window-handle-06"] }
 tokio.workspace = true
+tracing.workspace = true
+# Only the plain-text file logger: no regex / env-filter machinery.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt"] }
 directories = "6"
 rfd = "0.18"
 

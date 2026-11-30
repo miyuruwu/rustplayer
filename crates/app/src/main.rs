@@ -18,9 +18,11 @@ use player_downloader::{AudioFormat, DownloadError, Tools};
 use player_library::Library;
 use slint::{ComponentHandle, ModelRc, VecModel};
 use tokio::sync::{mpsc, watch};
+use tracing::{debug, info, warn};
 
-mod online_playback;
 mod delete_download;
+mod logging;
+mod online_playback;
 use online_playback::OnlinePlayback;
 
 // ---------------------------------------------------------------------------
@@ -811,9 +813,13 @@ impl App {
                 }
             }
             Msg::Audio(AudioEvent::Ended { generation }) if generation == self.generation => {
-                self.on_track_ended();
+                self.log_online_ended();
+                if !self.resume_cut_off_online() {
+                    self.on_track_ended();
+                }
             }
             Msg::Audio(AudioEvent::Error { generation, message, fatal }) if generation == self.generation => {
+                warn!(generation, fatal, online = self.online.is_some(), "audio error: {message}");
                 self.banner(message);
                 if fatal {
                     self.playing = false;
@@ -824,9 +830,17 @@ impl App {
                     }
                 }
             }
-            Msg::Audio(_) => {} // stale event from a track we already replaced
+            // Stale event from a track we already replaced. Position ticks are far
+            // too frequent to log; anything else (an Ended or Error that got
+            // dropped) is worth seeing when hunting a "stopped by itself" bug.
+            Msg::Audio(AudioEvent::Position { .. }) => {}
+            Msg::Audio(event) => {
+                debug!(?event, current = self.generation, "ignored stale audio event");
+            }
             Msg::OnlineReady { generation, result } if generation == self.generation => self.online_ready(result),
-            Msg::OnlineReady { .. } => {}
+            Msg::OnlineReady { generation, .. } => {
+                debug!(generation, current = self.generation, "ignored stale stream lookup");
+            }
 
             Msg::SearchDone(result) => {
                 if let Some(ui) = self.ui() {
@@ -957,6 +971,24 @@ fn main() {
 }
 
 fn run() -> Result<(), slint::PlatformError> {
+    // Start logging first so a failure during startup is recorded too.
+    let log_path = directories::ProjectDirs::from("", "", "RustPlayer")
+        .map(|d| d.data_dir().join("rustplayer.log"));
+    if let Some(path) = log_path {
+        let _ = logging::init(&path);
+    }
+    match Tools::locate(&app_dir()) {
+        Ok(tools) => {
+            let local = app_dir().join("tools");
+            info!(
+                ytdlp_in_tools_folder = tools.ytdlp.starts_with(&local),
+                ffmpeg_found = tools.ffmpeg_dir.is_some(),
+                "found yt-dlp"
+            );
+            logging::log_tool_versions(tools.ytdlp, tools.ffmpeg_dir);
+        }
+        Err(error) => info!("yt-dlp not found: {error}"),
+    }
     let music_dir = directories::UserDirs::new()
         .and_then(|u| u.audio_dir().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("Music"));

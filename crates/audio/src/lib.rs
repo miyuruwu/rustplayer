@@ -13,6 +13,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
+use tracing::{debug, info, warn};
 
 mod online;
 pub use online::OnlineAudio;
@@ -98,6 +99,9 @@ impl State {
     }
 
     fn stop(&mut self) {
+        if self.stream.is_some() {
+            debug!(generation = self.generation, "stopping online stream");
+        }
         if let Some(p) = self.player.take() {
             p.stop();
         }
@@ -145,27 +149,38 @@ fn run(rx: mpsc::Receiver<AudioCmd>, on_event: impl Fn(AudioEvent)) {
         let tick_ms = if st.stream.is_some() { 75 } else { 250 };
         match rx.recv_timeout(Duration::from_millis(tick_ms)) {
             Ok(AudioCmd::Load { generation, path, paused }) => {
+                info!(
+                    generation,
+                    paused,
+                    file = ?path.file_name().unwrap_or_default(),
+                    "load local file"
+                );
                 if let Err(message) = st.load(generation, path, paused) {
                     tracing::warn!("{message}");
                     on_event(AudioEvent::Error { generation, message, fatal: true });
                 }
             }
             Ok(AudioCmd::LoadOnline { generation, input, position_ms, paused }) => {
+                info!(generation, position_ms, paused, "load online stream");
                 if let Err(message) = st.load_online(generation, input, position_ms, paused) {
+                    warn!(generation, "online stream could not start: {message}");
                     on_event(AudioEvent::Error { generation, message, fatal: true });
                 }
             }
             Ok(AudioCmd::Play) => {
+                info!(generation = st.generation, online = st.stream.is_some(), "play");
                 if let Some(p) = &st.player {
                     p.play();
                 }
             }
             Ok(AudioCmd::Pause) => {
+                info!(generation = st.generation, online = st.stream.is_some(), "pause");
                 if let Some(p) = &st.player {
                     p.pause();
                 }
             }
             Ok(AudioCmd::Seek { ms }) => {
+                info!(generation = st.generation, ms, "seek");
                 if let Some(p) = &st.player {
                     if let Err(e) = p.try_seek(Duration::from_millis(ms)) {
                         on_event(AudioEvent::Error {
@@ -182,7 +197,10 @@ fn run(rx: mpsc::Receiver<AudioCmd>, on_event: impl Fn(AudioEvent)) {
                     p.set_volume(gain(st.slider_volume));
                 }
             }
-            Ok(AudioCmd::Stop) => st.stop(),
+            Ok(AudioCmd::Stop) => {
+                info!(generation = st.generation, "stop");
+                st.stop();
+            }
             Ok(AudioCmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -191,15 +209,24 @@ fn run(rx: mpsc::Receiver<AudioCmd>, on_event: impl Fn(AudioEvent)) {
         if st.loaded {
             if let Some(p) = &st.player {
                 if p.empty() {
-                    let failed = st.stream.take().is_some_and(|mut stream| stream.failed());
+                    let generation = st.generation;
+                    let mut stream = st.stream.take();
+                    let failed = stream.as_mut().is_some_and(|stream| stream.failed());
                     st.loaded = false;
                     if failed {
                         on_event(AudioEvent::Error {
-                            generation: st.generation, fatal: true,
+                            generation, fatal: true,
                             message: "The YouTube audio stream stopped. Try playing the song again.".into(),
                         });
                     } else {
-                        on_event(AudioEvent::Ended { generation: st.generation });
+                        on_event(AudioEvent::Ended { generation });
+                    }
+                    // Log after the event so the short wait for ffmpeg's exit
+                    // status in `end_report` cannot delay playback.
+                    match stream.as_mut().map(|stream| stream.end_report()) {
+                        Some(report) if failed => warn!(generation, "online stream FAILED: {report}"),
+                        Some(report) => info!(generation, "online stream ended: {report}"),
+                        None => debug!(generation, "local track ended"),
                     }
                 } else if !p.is_paused() {
                     on_event(AudioEvent::Position {

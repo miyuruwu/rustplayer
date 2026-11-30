@@ -210,12 +210,28 @@ pub async fn resolve_audio(tools: &Tools, video_id: &str, mark_segments: bool) -
         cmd.args(["--sponsorblock-mark", "music_offtopic,sponsor"]);
     }
     cmd.args(["--", &format!("https://www.youtube.com/watch?v={video_id}")]);
+    let started = std::time::Instant::now();
+    tracing::info!(video_id, mark_segments, "resolving stream URL with yt-dlp");
     let output = tokio::time::timeout(Duration::from_secs(45), cmd.output())
-        .await.map_err(|_| DownloadError::Other("Connecting to YouTube timed out".into()))?
-        .map_err(|err| spawn_error(&err))?;
+        .await.map_err(|_| {
+            tracing::warn!(video_id, "yt-dlp did not answer within 45 s");
+            DownloadError::Other("Connecting to YouTube timed out".into())
+        })?
+        .map_err(|err| {
+            tracing::warn!(video_id, "could not run yt-dlp: {err}");
+            spawn_error(&err)
+        })?;
     if !output.status.success() {
-        return Err(classify_error(&String::from_utf8_lossy(&output.stderr)));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let error = classify_error(&stderr);
+        tracing::warn!(
+            video_id, status = %output.status, elapsed_ms = started.elapsed().as_millis() as u64,
+            "yt-dlp failed ({error:?}). Its last output: {}",
+            stderr.lines().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ")
+        );
+        return Err(error);
     }
+    tracing::info!(video_id, elapsed_ms = started.elapsed().as_millis() as u64, "yt-dlp resolved the stream");
     parse_stream(&output.stdout, ffmpeg)
 }
 
@@ -246,6 +262,21 @@ fn parse_stream(contents: &[u8], ffmpeg: PathBuf) -> Result<YoutubeAudio> {
         return Err(DownloadError::VideoUnavailable);
     }
     let duration_ms = (stream.duration.unwrap_or_default() * 1000.0) as u64;
+    // Stream links are signed and expire. Log how long this one is valid for
+    // (never the link itself): a song longer than that would be cut off.
+    let expires_in_s = url
+        .query_pairs()
+        .find(|(key, _)| key == "expire")
+        .and_then(|(_, value)| value.parse::<u64>().ok())
+        .and_then(|at| {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+            Some(at as i64 - now as i64)
+        });
+    tracing::info!(
+        host = url.host_str().unwrap_or("?"), duration_ms, ?expires_in_s,
+        skip_ranges = stream.sponsorblock_chapters.len(),
+        "stream details"
+    );
     let mut chapters: Vec<_> = stream.sponsorblock_chapters.into_iter().filter_map(|chapter| {
         if !matches!(chapter.category.as_str(), "music_offtopic" | "sponsor") {
             return None;
